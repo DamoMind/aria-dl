@@ -4,16 +4,25 @@
 Torrents, magnet links, HTTP(S) (aria2c), and video sites (yt-dlp). Humans get a one-line status. Agents get one JSON value on stdout, documented exit codes, and `aria-dl tools` for function calling.
 
 Usage:
-  aria-dl add SOURCE [SOURCE ...] [--file FILE] [--dir DIR] [--when now|night] [--name LABEL] [--limit RATE] [--retries N] [--cookies-from-browser BROWSER[:PROFILE]] [--proxy URL] [--no-proxy] [--media] [--audio] [--max-height N] [--json]
+  aria-dl add SOURCE [SOURCE ...] [--file FILE] [--dir DIR] [--when now|night] [--name LABEL] [--limit RATE] [--retries N] [--cookies-from-browser BROWSER[:PROFILE]] [--proxy URL] [--no-proxy] [--media] [--audio] [--max-height N] [--referer URL] [--header 'Name: value'] [--json]
   aria-dl list [--json]
-  aria-dl status ID [ID ...] [--wait] [--timeout SEC] [--json]
+  aria-dl ps [--json]                            (running jobs, including orphan aria2c)
+  aria-dl status [ID ...] [--wait] [--timeout SEC] [--json]
+                                                 (no IDs: same as ps)
   aria-dl pause ID [ID ...] | all [--json]
   aria-dl resume ID [ID ...] | all | failed | paused [--json]
   aria-dl remove ID [ID ...] | failed | complete [--json]
   aria-dl log ID [-n N] [--json]
   aria-dl tick                                   (LaunchAgent safety net, on job exit, and at the next retry)
+  aria-dl cookies import FILE [--site SITE] [--json]
   aria-dl cookies refresh [--browser auto|chrome|brave|edge|firefox|safari|vivaldi[:PROFILE]] [--json]
   aria-dl cookies status [--json]
+  aria-dl sub add URL [--name LABEL] [--when now|night] [--json]
+  aria-dl sub list [--json]
+  aria-dl sub rm ID|URL [--json]
+  aria-dl sub fetch [--dry-run] [--json]
+  aria-dl sub install-agent [--hour 3] [--json]
+  aria-dl rules get [SITE] [--json] | rules set SITE KEY VALUE [--json] | rules unset SITE [KEY] [--json]
   aria-dl config get [KEY] [--json] | config set KEY VALUE [--json] | config unset KEY [--json]
   aria-dl version [--json]
   aria-dl schema                                 (output shapes and exit codes, JSON)
@@ -34,7 +43,7 @@ Concurrency  : up to 2 media (yt-dlp) + 3 aria2c jobs run at once; extras queue 
 Retries      : yt-dlp is started with --retries 5 --fragment-retries 5 --retry-sleep exp=1:30.
                A non-zero exit (except aria2c code 7, which stays "waiting") is retried
                --retries N times (default 5, env ARIA_DL_MAX_RETRIES, 0 disables) in state
-               "retrying", with backoff 2m, 5m, 15m, 30m, then 60m. One sleeper runs tick
+               "retrying", with backoff 2m, 5m, 15m, 30m, then 60m plus jitter. One sleeper runs tick
                at the next retry time. resume of a failed or retrying job resets the counter.
 Bulk         : resume failed re-queues failed and retrying jobs. resume paused re-queues
                paused jobs. resume all is paused, failed, waiting, and retrying.
@@ -52,6 +61,21 @@ Proxy        : optional yt-dlp --proxy for media jobs only. Never changes the sy
                Precedence: --proxy/--no-proxy on the job, then ARIA_DL_YOUTUBE_PROXY /
                ARIA_DL_PROXY, then config.json. "" or "none" disables. If the proxy
                port is closed, that attempt goes direct.
+               BitTorrent/magnet jobs never use a proxy.
+BT defaults  : every magnet/torrent job gets its own DHT files under the job dir
+               (seeded from a populated dht.dat if one exists), DHT entry points,
+               and a short curated tracker list with dead hosts dropped at start.
+               `aria-dl ps` shows every running download, including aria2c processes
+               that no longer have a job record.
+0.7          : gallery-dl for Instagram/X/Pinterest images (yt-dlp still does video).
+               `cookies import FILE [--site]` stores Netscape cookies at 0600; never printed.
+               rqbit (Apache-2.0) retries a magnet if aria2 gets no metadata after
+               bt_metadata_timeout seconds (default 600). BT never uses a proxy.
+               .m3u8/.mpd URLs go to yt-dlp/ffmpeg; --referer / --header supported.
+               Failed or stalled jobs retry with exponential backoff + jitter.
+               `aria-dl sub` watches YouTube/Bilibili channels; a 03:00 LaunchAgent
+               fetches new items with a download archive. Existing agents are left alone.
+               `aria-dl rules` sets per-site quality, audio, subs, embeds, and folders.
 Jobs live in ~/.local/share/aria-dl/jobs/<ID>/ ; downloads resume automatically (--continue).
 Same URL is the same job id (no duplicate). Re-adding a finished or running job reports that id and leaves it.
 
@@ -65,12 +89,14 @@ Exit codes:
   6 --wait timed out
   130 interrupted
 JSON never includes cookie values or proxy usernames/passwords. Proxy fields are host:port.
-`aria-dl schema` and AGENTS.md describe the fields. See README "Use with AI agents".
+`aria-dl schema` and AGENTS.md describe the fields.
+完整使用说明见 README.md（源码目录，或 ~/.local/share/aria-dl/README.md），以及 https://github.com/DamoMind/aria-dl 。
+`aria-dl help` 打印文档位置；`aria-dl --help` 是命令一览。
 """
-import argparse, errno, fcntl, hashlib, json, os, re, signal, socket, subprocess, sys, tempfile, time, shutil, datetime
+import argparse, errno, fcntl, hashlib, json, os, random, re, signal, socket, subprocess, sys, tempfile, time, shutil, datetime
 from urllib.parse import urlparse
 
-VERSION = "0.5.0"
+VERSION = "0.7.0"
 # Distinct, stable process statuses. Plain queries stay 0 when the id exists.
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -85,6 +111,7 @@ DEFAULT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 TAKES_VALUE = {
     "-f", "--file", "--dir", "--when", "--name", "--limit", "--max-height",
     "--retries", "--cookies-from-browser", "--proxy", "--browser", "-n", "--timeout",
+    "--referer", "--header", "--site",
 }
 GLOBAL_JSON = False
 GLOBAL_YES = False
@@ -104,12 +131,49 @@ BASE = data_home()
 JOBS = os.path.join(BASE, "jobs")
 LOCK = os.path.join(BASE, ".tick.lock")
 TRACKERS_URL = "https://cf.trackerslist.com/best_aria2.txt"
+# Short public list used for every magnet/torrent job. Dead hosts are dropped at start.
+DEFAULT_TRACKERS = (
+    "udp://tracker.opentrackr.org:1337/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.qu.ax:6969/announce",
+    "https://tracker.imgoingto.icu:443/announce",
+)
+DHT_ENTRY_POINTS = (
+    ("dht.transmissionbt.com", 6881),
+    ("router.bittorrent.com", 6881),
+    ("router.utorrent.com", 6881),
+    ("dht.libtorrent.org", 25401),
+)
+DHT_MIN_BYTES = 100
 MEDIA_HOSTS = re.compile(r"^https?://([\w-]+\.)*(youtube\.com|youtu\.be|bilibili\.com|b23\.tv|x\.com|twitter\.com|vimeo\.com|nicovideo\.jp|tiktok\.com|instagram\.com|soundcloud\.com)(/|$)", re.I)
 YOUTUBE_HOSTS = re.compile(r"^https?://([\w-]+\.)*(youtube\.com|youtu\.be)(/|$)", re.I)
-CONFIG_KEYS = ("youtube_proxy", "proxy", "cookies_from_browser")
+
+GALLERY_HOSTS = re.compile(
+    r"^https?://([\w-]+\.)*(instagram\.com|instagr\.am|x\.com|twitter\.com|pinterest\.com|pinterest\.[a-z.]+|pin\.it)(/|$)",
+    re.I,
+)
+BILIBILI_HOSTS = re.compile(r"^https?://([\w-]+\.)*(bilibili\.com|b23\.tv)(/|$)", re.I)
+HLS_EXT = re.compile(r"\.(m3u8|mpd)(\?|$)", re.I)
+
+def is_hls_url(src):
+    if not src:
+        return False
+    try:
+        path = urlparse(src).path or ""
+    except Exception:
+        path = src
+    return bool(HLS_EXT.search(path) or HLS_EXT.search(src))
+
+CONFIG_KEYS = ("youtube_proxy", "proxy", "cookies_from_browser", "bt_metadata_timeout", "stall_timeout")
 YTP = re.compile(r"\[download\]\s+([\d.]+)% of\s+~?\s*([\d.]+\w*B)(?: at\s+([\d.]+\w*B/s|Unknown B/s))?(?: ETA (\S+))?")
 COOKIES = os.path.join(BASE, "cookies", "youtube.txt")
-PROG = re.compile(r"\[#\w+ ([\d.]+\w*B)/([\d.]+\w*B)\((\d+)%\) CN:(\d+)(?: SD:(\d+))? DL:([\d.]+\w*B)(?: ETA:(\S+?))?\]")
+PROG = re.compile(r"\[#\w+ ([\d.]+\w*B)/([\d.]+\w*B)(?:\((\d+)%\))? CN:(\d+)(?: SD:(\d+))? DL:([\d.]+\w*B)(?: UL:[\d.]+\w*B(?:\([\d.]+\w*B\))?)?(?: ETA:(\S+?))?\]")
 MAX_MEDIA = int(os.environ.get("ARIA_DL_MAX_MEDIA", "2"))
 MAX_ARIA = int(os.environ.get("ARIA_DL_MAX_ARIA", "3"))
 try: DEFAULT_RETRIES = max(0, int(os.environ.get("ARIA_DL_MAX_RETRIES", "5")))
@@ -136,6 +200,8 @@ def redact(text):
     text = str(text)
     text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@", r"\1", text)
     text = re.sub(r"(?i)(^|[\s;])((?:cookie|authorization)\s*[:=]\s*)\S+", r"\1\2[redacted]", text)
+    text = re.sub(r"(?i)(--rpc-secret=)\S+", r"\1[redacted]", text)
+    text = re.sub(r"(?i)(rpc-secret[=:\s]+)\S+", r"\1[redacted]", text)
     return text
 
 def fail(code, error, message, hint=None):
@@ -227,6 +293,8 @@ def alive(pid):
     except Exception: return False
 def kind_of(src, media=False):
     if src.startswith("magnet:"): return "magnet"
+    if is_hls_url(src): return "hls"
+    if not media and GALLERY_HOSTS.match(src): return "gallery"
     if media or MEDIA_HOSTS.match(src): return "media"
     if re.match(r"^(https?|ftp)://", src): return "url"
     if os.path.isfile(os.path.expanduser(src)): return "torrent"
@@ -244,7 +312,7 @@ def night_ok():
     h = datetime.datetime.now().hour
     return (h >= 22 or h < 8) and wifi_default()
 
-def pool_of(j): return "media" if j.get("kind") == "media" else "aria"
+def pool_of(j): return "media" if j.get("kind") in ("media", "gallery", "hls") else "aria"
 def pool_cap(pool): return MAX_MEDIA if pool == "media" else MAX_ARIA
 
 def progress(j):
@@ -266,15 +334,18 @@ def progress(j):
             if y: return {"percent": int(float(y.group(1))), "total": y.group(2), "speed": y.group(3), "eta": y.group(4), "connections": None}
         except FileNotFoundError: pass
         return {}
-    return {"done": last.group(1), "total": last.group(2), "percent": int(last.group(3)),
+    pct = int(last.group(3)) if last.group(3) is not None else None
+    return {"done": last.group(1), "total": last.group(2), "percent": pct,
             "connections": int(last.group(4)), "seeds": int(last.group(5)) if last.group(5) else None,
-            "speed": last.group(6) + "/s", "eta": last.group(7)}
+            "speed": last.group(6) + "/s" if last.group(6) else None, "eta": last.group(7)}
 
 def retry_limit(j):
     limit = j.get("max_retries")
     return limit if type(limit) is int else DEFAULT_RETRIES
 def retry_delay(count):
-    return RETRY_BACKOFFS[min(max(int(count), 1), len(RETRY_BACKOFFS)) - 1]
+    base = RETRY_BACKOFFS[min(max(int(count), 1), len(RETRY_BACKOFFS)) - 1]
+    # Equal-ish jitter: 75%–125% of the scheduled backoff.
+    return max(1, int(base * (0.75 + random.random() * 0.5)))
 def recent_log(job_id):
     lp = os.path.join(jdir(job_id), "aria2.log")
     try:
@@ -406,7 +477,10 @@ def tcc_blocked(text, browser):
     return False
 def domain_ok(domain):
     d = (domain or "").lower().lstrip(".")
-    return d == "youtube.com" or d.endswith(".youtube.com") or d == "google.com" or d.endswith(".google.com")
+    if not d or " " in d or "/" in d:
+        return False
+    # Any real hostname is fine (YouTube, Instagram, X, Pinterest, Bilibili, ...).
+    return bool(re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", d))
 def parse_netscape(text):
     rows = []
     for raw in (text or "").splitlines():
@@ -619,47 +693,1479 @@ def mark_dependency(j, tool):
              next_retry_ts=None, next_retry_at=None)
     save(j)
 
+
+def is_bt_job(j):
+    kind = j.get("kind") or ""
+    src = j.get("source") or ""
+    return kind in ("magnet", "torrent") or src.endswith(".torrent") or src.startswith("magnet:")
+
+def tracker_host(url):
+    m = re.match(r"^[a-z0-9]+://([^/:]+)", url, re.I)
+    return m.group(1) if m else None
+
+def host_resolves(host):
+    if not host:
+        return False
+    try:
+        socket.getaddrinfo(host, None)
+        return True
+    except Exception:
+        return False
+
+def tracker_port(url):
+    m = re.match(r"^([a-z0-9]+)://[^/:]+(?::(\d+))?", url, re.I)
+    if not m:
+        return None
+    scheme, port = m.group(1).lower(), m.group(2)
+    if port:
+        return int(port)
+    return {"udp": 6969, "http": 80, "https": 443}.get(scheme)
+
+def tracker_reachable(url, timeout=2.0):
+    """True if the tracker answers. DNS-only is not enough: fake-IP resolvers map every name."""
+    url = (url or "").strip()
+    host = tracker_host(url)
+    port = tracker_port(url)
+    if not host or not port:
+        return False
+    scheme = (re.match(r"^([a-z0-9]+):", url, re.I) or [None, ""])[1].lower()
+    if scheme in ("http", "https"):
+        try:
+            import urllib.request, urllib.error
+            req = urllib.request.Request(url, method="HEAD")
+            urllib.request.urlopen(req, timeout=timeout)
+            return True
+        except urllib.error.HTTPError:
+            return True
+        except Exception:
+            try:
+                req = urllib.request.Request(url, method="GET")
+                urllib.request.urlopen(req, timeout=timeout)
+                return True
+            except urllib.error.HTTPError:
+                return True
+            except Exception:
+                return False
+    if scheme != "udp":
+        return False
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
+    except Exception:
+        return False
+    tid = os.urandom(4)
+    pkt = __import__("struct").pack(">QII", 0x41727101980, 0, int.from_bytes(tid, "big"))
+    for family, typ, proto, canon, sockaddr in infos:
+        s = None
+        try:
+            s = socket.socket(family, socket.SOCK_DGRAM)
+            s.settimeout(timeout)
+            s.sendto(pkt, sockaddr)
+            data, _ = s.recvfrom(32)
+            if len(data) >= 8:
+                return True
+        except Exception:
+            pass
+        finally:
+            if s is not None:
+                try: s.close()
+                except Exception: pass
+    return False
+
+def live_trackers(candidates=None, timeout=2.0):
+    cand, seen = [], set()
+    for url in (candidates if candidates is not None else DEFAULT_TRACKERS):
+        url = (url or "").strip()
+        if not url or url in seen:
+            continue
+        cand.append(url); seen.add(url)
+    if not cand:
+        return []
+    ok = set()
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    with ThreadPoolExecutor(max_workers=min(8, len(cand))) as ex:
+        futs = {ex.submit(tracker_reachable, url, timeout): url for url in cand}
+        for fut in as_completed(futs):
+            url = futs[fut]
+            try:
+                if fut.result():
+                    ok.add(url)
+            except Exception:
+                pass
+    return [u for u in cand if u in ok]
+
+def find_populated_dht(name="dht.dat"):
+    cands = []
+    if os.path.isdir(JOBS):
+        try:
+            names = os.listdir(JOBS)
+        except OSError:
+            names = []
+        for job_id in names:
+            p = os.path.join(JOBS, job_id, name)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if st.st_size >= DHT_MIN_BYTES:
+                cands.append((st.st_size, st.st_mtime, p))
+    p = os.path.join(os.path.expanduser("~"), ".aria2", name)
+    try:
+        st = os.stat(p)
+        if st.st_size >= DHT_MIN_BYTES:
+            cands.append((st.st_size, st.st_mtime, p))
+    except OSError:
+        pass
+    if not cands:
+        return None
+    cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return cands[0][2]
+
+def seed_job_dht(job_dir):
+    """Copy a populated routing table into job_dir if the job has none yet. Never deletes the source."""
+    os.makedirs(job_dir, exist_ok=True)
+    dest = os.path.join(job_dir, "dht.dat")
+    dest6 = os.path.join(job_dir, "dht6.dat")
+    seeded_from = None
+    src = find_populated_dht("dht.dat")
+    if src and os.path.abspath(src) != os.path.abspath(dest):
+        try:
+            cur = os.path.getsize(dest) if os.path.isfile(dest) else 0
+        except OSError:
+            cur = 0
+        if cur < DHT_MIN_BYTES:
+            tmp = dest + ".tmp"
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dest)
+            seeded_from = src
+    src6 = find_populated_dht("dht6.dat")
+    if src6 and os.path.abspath(src6) != os.path.abspath(dest6):
+        try:
+            cur6 = os.path.getsize(dest6) if os.path.isfile(dest6) else 0
+        except OSError:
+            cur6 = 0
+        if cur6 < DHT_MIN_BYTES:
+            tmp = dest6 + ".tmp"
+            shutil.copy2(src6, tmp)
+            os.replace(tmp, dest6)
+    return dest, dest6, seeded_from
+
+def pick_rpc_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return int(port)
+
+def new_rpc_secret():
+    return hashlib.sha256(os.urandom(32)).hexdigest()[:32]
+
+def apply_bt_defaults(j, d, persist=True):
+    """Build per-job DHT / tracker / localhost-only RPC flags. Never adds a proxy."""
+    dht, dht6, seeded = seed_job_dht(d)
+    extra = [
+        "--enable-dht=true", "--enable-dht6=true",
+        "--dht-file-path=" + dht, "--dht-file-path6=" + dht6,
+    ]
+    entries = []
+    for host, port in DHT_ENTRY_POINTS:
+        if host_resolves(host):
+            entries.append("%s:%d" % (host, port))
+    if entries:
+        for ep in entries:
+            extra.append("--dht-entry-point=" + ep)
+        extra.append("--dht-entry-point=" + entries[0])
+        for ep in entries:
+            extra.append("--dht-entry-point6=" + ep)
+        extra.append("--dht-entry-point6=" + entries[0])
+    custom = (j.get("bt_tracker") or "").strip()
+    cand = [x.strip() for x in custom.split(",") if x.strip()] if custom else list(DEFAULT_TRACKERS)
+    trackers = live_trackers(cand)
+    if not trackers:
+        trackers = live_trackers(DEFAULT_TRACKERS)
+    port = pick_rpc_port()
+    secret = j.get("rpc_secret") or new_rpc_secret()
+    extra += [
+        "--enable-rpc=true",
+        "--rpc-listen-all=false",
+        "--rpc-allow-origin-all=false",
+        "--rpc-listen-port=%d" % port,
+        "--rpc-secret=%s" % secret,
+    ]
+    if persist:
+        # Store flags without the secret so job.json listings stay safe-ish;
+        # the secret lives only in rpc_secret and is never printed by ps/list/status.
+        j["aria2_options"] = [a for a in extra if not a.startswith("--rpc-secret=")]
+        if trackers:
+            j["bt_tracker"] = ",".join(trackers)
+        j["rpc_port"] = port
+        j["rpc_secret"] = secret
+        if seeded:
+            j["dht_seed_from"] = seeded
+    return extra, trackers
+
+def classify_run_state(prog, log_tail=""):
+    meta = "[METADATA]" in (log_tail or "") or "[MEMORY][METADATA]" in (log_tail or "")
+    total = (prog or {}).get("total")
+    done = (prog or {}).get("done")
+    speed = (prog or {}).get("speed") or ""
+    moving = bool(speed) and not speed.startswith("0") and speed not in ("0B/s", "0KiB/s", "Unknown B/s")
+    if meta and (not total or total == "0B"):
+        return "stalled" if not moving else "metadata"
+    if moving:
+        return "downloading"
+    if done and total and done != total and total != "0B":
+        return "stalled"
+    if meta:
+        return "metadata"
+    if total and total != "0B":
+        return "stalled"
+    return "metadata" if meta else "stalled"
+
+def session_log_tail(job_dir, nbytes=40000):
+    lp = os.path.join(job_dir, "aria2.log")
+    try:
+        with open(lp, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - nbytes))
+            return f.read().decode("utf-8", "ignore")
+    except OSError:
+        return ""
+
+def last_session(text):
+    idx = text.rfind("==== start ")
+    return text[idx:] if idx != -1 else text
+
+def rpc_tell_active(port, secret, timeout=1.5):
+    """Query a localhost-only aria2 RPC. The secret is never logged or returned."""
+    if not port or not secret:
+        return None
+    try:
+        import urllib.request
+        body = {
+            "jsonrpc": "2.0", "id": "ps", "method": "aria2.tellActive",
+            "params": ["token:%s" % secret, ["gid", "status", "totalLength", "completedLength",
+                       "downloadSpeed", "uploadSpeed", "connections", "numSeeders", "dir",
+                       "errorMessage", "files", "bittorrent"]],
+        }
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/jsonrpc" % int(port),
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode())
+        return data.get("result")
+    except Exception:
+        return None
+
+def bytes_human(n):
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return None
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            if unit == "B":
+                return "%dB" % n
+            val = n if unit == "B" else (n / 1.0)
+            return ("%d%s" % (n, unit)) if unit == "B" else ("%.1f%s" % (n, unit))
+        n = n / 1024.0
+    return None
+
+def progress_from_rpc_item(item):
+    try:
+        total = int(item.get("totalLength") or 0)
+        done = int(item.get("completedLength") or 0)
+        speed = int(item.get("downloadSpeed") or 0)
+    except (TypeError, ValueError):
+        return {}
+    pct = int(done * 100 / total) if total else None
+    eta = None
+    if speed > 0 and total > done:
+        secs = int((total - done) / speed)
+        if secs < 60:
+            eta = "%ds" % secs
+        elif secs < 3600:
+            eta = "%dm%ds" % (secs // 60, secs % 60)
+        else:
+            eta = "%dh%dm" % (secs // 3600, (secs % 3600) // 60)
+    files = item.get("files") or []
+    meta = any("[METADATA]" in ((f.get("path") or "")) for f in files)
+    return {
+        "done": bytes_human(done) if done or total else "0B",
+        "total": bytes_human(total) if total else ("0B" if meta else None),
+        "percent": pct,
+        "speed": (bytes_human(speed) + "/s") if speed else "0B/s",
+        "connections": int(item.get("connections") or 0),
+        "seeds": int(item["numSeeders"]) if item.get("numSeeders") not in (None, "") else None,
+        "eta": eta,
+        "_meta": meta,
+    }
+
+def proc_etime(pid):
+    try:
+        out = subprocess.check_output(["ps", "-p", str(pid), "-o", "etime="], text=True).strip()
+        return out or None
+    except Exception:
+        return None
+
+def list_aria2c_procs():
+    rows = []
+    try:
+        out = subprocess.check_output(["ps", "axww", "-o", "pid=,etime=,command="], text=True)
+    except Exception:
+        return rows
+    for line in out.splitlines():
+        try:
+            pid_s, etime, cmd = line.strip().split(None, 2)
+        except ValueError:
+            continue
+        base = cmd.split()[0] if cmd.split() else ""
+        if not (cmd.lstrip().startswith("aria2c") or base.endswith("aria2c")):
+            continue
+        pid = int(pid_s)
+        cwd = ""
+        try:
+            lo = subprocess.check_output(["lsof", "-nP", "-a", "-d", "cwd", "-p", str(pid)],
+                                         text=True, stderr=subprocess.DEVNULL)
+            for ln in lo.splitlines()[1:]:
+                if " cwd " in ln or ln.rstrip().endswith(tuple(" /")):
+                    cwd = ln.rsplit(None, 1)[-1]
+        except Exception:
+            pass
+        rows.append({"pid": pid, "etime": etime, "cmd": cmd, "cwd": cwd})
+    return rows
+
+def magnet_name(cmd):
+    m = re.search(r"[?&]dn=([^&\s]+)", cmd or "")
+    if m:
+        try:
+            from urllib.parse import unquote
+            return unquote(m.group(1))
+        except Exception:
+            return m.group(1)
+    return None
+
+def running_processes():
+    """Every running download, including orphan aria2c with no job.json."""
+    jobs = []
+    if os.path.isdir(JOBS):
+        try:
+            jobs = all_jobs()
+        except Exception:
+            jobs = []
+    by_id = {j["id"]: j for j in jobs}
+    procs = list_aria2c_procs()
+    used_pids = set()
+    rows = []
+
+    def attach_progress(row, j=None, job_dir=None, proc=None):
+        prog = {}
+        tail = session_log_tail(job_dir) if job_dir else ""
+        session = last_session(tail)
+        if j and j.get("rpc_port") and j.get("rpc_secret"):
+            active = rpc_tell_active(j.get("rpc_port"), j.get("rpc_secret"))
+            if active:
+                prog = progress_from_rpc_item(active[0])
+                if prog.get("_meta"):
+                    session += " [METADATA]"
+        if not prog and j:
+            prog = progress(j) or {}
+        if not prog and session:
+            last = None
+            for line in session.splitlines():
+                m = PROG.search(line)
+                if m:
+                    last = m
+            if last:
+                pct = int(last.group(3)) if last.group(3) is not None else None
+                prog = {"done": last.group(1), "total": last.group(2), "percent": pct,
+                        "connections": int(last.group(4)),
+                        "seeds": int(last.group(5)) if last.group(5) else None,
+                        "speed": last.group(6) + "/s" if last.group(6) else None,
+                        "eta": last.group(7)}
+        row.update({k: prog.get(k) for k in ("percent", "done", "total", "speed", "eta", "connections", "seeds")})
+        fill_bytes(row)
+        row["run_state"] = classify_run_state(row, session)
+        return row
+
+    # Jobs that are running or have a live pid
+    for j in jobs:
+        found_proc = None
+        job_dir = jdir(j["id"])
+        for proc in procs:
+            if proc["pid"] in used_pids:
+                continue
+            if job_dir and proc.get("cwd") and os.path.abspath(proc["cwd"]) == os.path.abspath(job_dir):
+                found_proc = proc
+                break
+            if j.get("pid") and (proc["pid"] == j["pid"] or j["pid"] and ("/jobs/%s" % j["id"]) in (proc.get("cmd") or "")):
+                found_proc = proc
+                break
+            src = j.get("source") or ""
+            m = re.search(r"btih:([a-zA-Z0-9]+)", src, re.I)
+            if m and m.group(1).lower() in (proc.get("cmd") or "").lower():
+                found_proc = proc
+                break
+        live = bool(found_proc) or (j.get("state") == "running" and alive(j.get("pid") or 0))
+        if not live:
+            continue
+        pid = (found_proc or {}).get("pid") or j.get("pid")
+        if pid:
+            used_pids.add(int(pid))
+        # also mark aria2c child if we only have the shell pid
+        if found_proc:
+            used_pids.add(found_proc["pid"])
+        row = {
+            "id": j["id"],
+            "name": j.get("name") or magnet_name(j.get("source") or "") or j["id"],
+            "kind": j.get("kind"),
+            "type": j.get("kind"),
+            "pid": pid,
+            "aria2c_pid": (found_proc or {}).get("pid"),
+            "state": j.get("state") or "running",
+            "when": j.get("when"),
+            "uptime": (found_proc or {}).get("etime") or proc_etime(pid),
+            "orphan": False,
+            "dir": j.get("dir"),
+        }
+        rows.append(attach_progress(row, j=j, job_dir=job_dir, proc=found_proc))
+
+    # Orphan aria2c: cwd under JOBS or magnet in cmdline, no job.json
+    for proc in procs:
+        if proc["pid"] in used_pids:
+            continue
+        cwd = proc.get("cwd") or ""
+        cmd = proc.get("cmd") or ""
+        job_id = None
+        if cwd.startswith(JOBS + os.sep) or cwd.rstrip("/") == JOBS:
+            job_id = os.path.basename(cwd.rstrip("/"))
+        if not job_id and "magnet:" not in cmd and "--bt-tracker=" not in cmd and "--enable-dht" not in cmd:
+            continue
+        name = magnet_name(cmd)
+        if job_id and job_id in by_id:
+            continue
+        # leftover dir name (e.g. 1bcfacbe after remove)
+        display = name
+        if job_id and os.path.isdir(os.path.join(JOBS, job_id)):
+            display = name or job_id
+        row = {
+            "id": job_id or ("orphan-%s" % proc["pid"]),
+            "name": display or "aria2c",
+            "kind": "magnet" if "magnet:" in cmd else "torrent" if ".torrent" in cmd else "aria2c",
+            "type": "magnet" if "magnet:" in cmd else "torrent" if ".torrent" in cmd else "aria2c",
+            "pid": proc["pid"],
+            "aria2c_pid": proc["pid"],
+            "state": "running",
+            "when": None,
+            "uptime": proc.get("etime"),
+            "orphan": True,
+            "dir": cwd or None,
+        }
+        job_dir = os.path.join(JOBS, job_id) if job_id else cwd
+        rows.append(attach_progress(row, j=None, job_dir=job_dir, proc=proc))
+        used_pids.add(proc["pid"])
+    seen_ids = {r.get("id") for r in rows}
+    for j in jobs:
+        if j.get("state") != "retrying":
+            continue
+        if j.get("id") in seen_ids:
+            continue
+        row = {
+            "id": j["id"],
+            "name": j.get("name") or j["id"],
+            "kind": j.get("kind"),
+            "type": j.get("kind"),
+            "pid": None,
+            "aria2c_pid": None,
+            "state": "retrying",
+            "run_state": "retrying",
+            "when": j.get("when"),
+            "uptime": None,
+            "orphan": False,
+            "dir": j.get("dir"),
+            "engine": j.get("engine"),
+            "retry_count": j.get("retry_count"),
+            "max_retries": retry_limit(j),
+            "next_retry_at": j.get("next_retry_at"),
+            "last_error": j.get("last_error"),
+        }
+        rows.append(row)
+        seen_ids.add(j["id"])
+    for r in rows:
+        jid = r.get("id")
+        if jid and jid in by_id:
+            r.setdefault("engine", by_id[jid].get("engine"))
+            r.setdefault("retry_count", by_id[jid].get("retry_count"))
+            r.setdefault("max_retries", retry_limit(by_id[jid]))
+            r.setdefault("next_retry_at", by_id[jid].get("next_retry_at"))
+            r.setdefault("last_error", by_id[jid].get("last_error"))
+    rows.sort(key=lambda r: (0 if not r.get("orphan") else 1, 0 if r.get("state") != "retrying" else 1, r.get("id") or ""))
+    return rows
+
+def display_name(name):
+    if not name:
+        return name
+    try:
+        from urllib.parse import unquote
+        return unquote(name)
+    except Exception:
+        return name
+
+def format_ps_line(v):
+    pr = ""
+    if v.get("percent") is not None and v.get("done") is not None:
+        pr = "%s%% %s/%s" % (v["percent"], v.get("done"), v.get("total") or "?")
+    elif v.get("done") or v.get("total"):
+        pr = "%s/%s" % (v.get("done") or "0B", v.get("total") or "?")
+    bits = [pr]
+    if v.get("speed"):
+        bits.append(v["speed"])
+    if v.get("seeds") is not None:
+        bits.append("seeds:%s" % v["seeds"])
+    if v.get("connections") is not None:
+        bits.append("peers:%s" % v["connections"])
+    if v.get("eta"):
+        bits.append("eta:%s" % v["eta"])
+    prog = " ".join(b for b in bits if b)
+    flag = " orphan" if v.get("orphan") else ""
+    eng = v.get("engine")
+    if eng and eng not in ("aria2", "aria2c", None):
+        flag = " engine:%s" % eng + flag
+    lab = retry_label(v)
+    if lab:
+        flag = " " + lab + flag
+    return "%s  %s  %s  pid:%s  up:%s  %s  %s%s" % (
+        v.get("id"),
+        (v.get("run_state") or v.get("state") or "").ljust(12),
+        (v.get("kind") or v.get("type") or "").ljust(7),
+        v.get("aria2c_pid") or v.get("pid") or "-",
+        v.get("uptime") or "-",
+        prog,
+        display_name(v.get("name")) or "",
+        flag,
+    )
+
+def cmd_ps(as_json):
+    rows = running_processes()
+    # Never leak rpc_secret if a job object slipped in
+    safe = []
+    for r in rows:
+        d = {k: v for k, v in r.items() if k not in ("rpc_secret", "rpc-secret")}
+        safe.append(d)
+    if as_json:
+        emit(safe)
+    elif not safe:
+        print("no running jobs")
+    else:
+        for v in safe:
+            print(format_ps_line(v).rstrip())
+    return safe
+
+def selftest():
+    """Dry-run checks for BT defaults, no-proxy on BT, and ps. No network downloads."""
+    errors = []
+    def check(cond, msg):
+        if not cond:
+            errors.append(msg)
+
+    # isolated job dir; do not touch the real JOBS tree
+    tmp = tempfile.mkdtemp(prefix="aria-dl-selftest-")
+    try:
+        job_dir = os.path.join(tmp, "jobs", "testhash")
+        os.makedirs(job_dir, exist_ok=True)
+        # fake a populated seed
+        seed = os.path.join(tmp, "seed-dht.dat")
+        with open(seed, "wb") as f:
+            f.write(b"A" * 200)
+        # temporarily look at this seed via a fake job folder under JOBS? We can't
+        # change JOBS. seed_job_dht uses JOBS and ~/.aria2. Copy into a name under
+        # the real JOBS would be invasive. Instead test helpers with monkeypatch
+        # by writing into job_dir only and calling apply_bt_defaults which seeds
+        # only if a populated source exists. If none exists, dest may be missing
+        # until aria2c creates it — that's OK.
+        j = {"id": "testhash", "kind": "magnet", "source": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Test",
+             "dir": tmp, "when": "now", "state": "queued"}
+        extra, trackers = apply_bt_defaults(j, job_dir, persist=True)
+        joined = " ".join(extra)
+        check(any(a.startswith("--dht-file-path=" + job_dir) for a in extra), "per-job dht-file-path missing")
+        check("--enable-dht=true" in extra and "--enable-dht6=true" in extra, "DHT flags missing")
+        check("--dht-entry-point=" in joined, "DHT entry point missing (or none resolved)")
+        check("--rpc-listen-all=false" in extra, "rpc-listen-all must be false")
+        check(any(a.startswith("--rpc-listen-port=") for a in extra), "rpc port missing")
+        check("127.0.0.1" not in joined or "--rpc-listen-all=false" in extra, "rpc listen all")
+        check(not any("proxy" in a.lower() for a in extra), "BT defaults must not set a proxy")
+        check("token:" not in joined, "token leaked into args list unexpectedly")
+        check(isinstance(trackers, list), "trackers should be a list")
+        check("rpc_secret" in j and j.get("rpc_port"), "rpc fields not persisted")
+        # persist must not put the raw secret into aria2_options
+        check(not any(str(a).startswith("--rpc-secret=") for a in (j.get("aria2_options") or [])),
+              "rpc secret should not be stored in aria2_options")
+        # media jobs must not be treated as BT
+        check(not is_bt_job({"kind": "media", "source": "https://youtu.be/xxxxxxxxxxx"}), "youtube misclassified as BT")
+        check(is_bt_job({"kind": "magnet", "source": "magnet:?xt=urn:btih:abc"}), "magnet not classified as BT")
+        check(is_bt_job({"kind": "torrent", "source": "/tmp/x.torrent"}), "torrent not classified as BT")
+        # dead tracker dropped
+        dropped = live_trackers(["udp://this-host-should-not-resolve-aria-dl-test.invalid:6969/announce"])
+        check(dropped == [], "unresolvable tracker was not dropped")
+        # ps should not raise
+        try:
+            running_processes()
+        except Exception as e:
+            errors.append("running_processes raised: %s" % e)
+        # redact hides rpc secret
+        hidden = redact("aria2c --rpc-secret=supersecretvalue --enable-rpc=true")
+        check("supersecretvalue" not in (hidden or ""), "redact leaked rpc-secret")
+        check("[redacted]" in (hidden or ""), "redact did not mask rpc-secret")
+        ul = "[#477a33 1.6GiB/7.0GiB(24%) CN:25 SD:9 DL:2.8MiB UL:5.2KiB(9.4MiB) ETA:31m57s]"
+        mu = PROG.search(ul)
+        check(mu is not None, "PROG missed a progress line that includes UL")
+        if mu:
+            check(mu.group(1)=="1.6GiB" and mu.group(3)=="24" and mu.group(6)=="2.8MiB" and mu.group(7)=="31m57s",
+                  "PROG UL groups wrong: %r" % (mu.groups(),))
+        nou = "[#2eba65 0B/0B CN:3 SD:0 DL:0B]"
+        check(PROG.search(nou) is not None, "PROG missed a 0B/0B metadata line")
+        check(kind_of("https://www.instagram.com/p/abc/") == "gallery", "instagram should use gallery-dl")
+        check(kind_of("https://x.com/user/status/1") == "gallery", "X posts should use gallery-dl")
+        check(kind_of("https://www.pinterest.com/pin/123/") == "gallery", "pinterest should use gallery-dl")
+        check(kind_of("https://www.instagram.com/p/abc/", media=True) == "media", "--media should force yt-dlp")
+        check(kind_of("https://www.youtube.com/watch?v=aaaaaaaaaaa") == "media", "youtube should stay on yt-dlp")
+        check(kind_of("https://example.com/live/master.m3u8") == "hls", "m3u8 should be hls")
+        check(kind_of("https://example.com/dash.mpd") == "hls", "mpd should be hls")
+        check(kind_of("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567") == "magnet", "magnet routing")
+        check(job_proxy({"kind": "magnet", "source": "magnet:?xt=urn:btih:abc", "proxy": "http://127.0.0.1:2081"}) is None, "BT must never get a proxy")
+        check(job_proxy({"kind": "gallery", "source": "https://www.instagram.com/p/abc/", "proxy": "http://127.0.0.1:2081"}) is None, "gallery must not use the YouTube 2081 proxy")
+        check(job_proxy({"kind": "hls", "source": "https://example.com/a.m3u8", "proxy": "http://127.0.0.1:2081"}) is None, "HLS must not use the YouTube 2081 proxy")
+        rq = build_rqbit_args({"id": "x", "kind": "magnet", "source": "magnet:?xt=urn:btih:abc", "dir": "/tmp"})
+        check(rq[:4] == ["rqbit", "download", "--overwrite", "-o"], "rqbit argv prefix")
+        check(not any("proxy" in a.lower() or "socks" in a.lower() for a in rq), "rqbit must not get a proxy flag")
+        delays = [retry_delay(1) for _ in range(12)]
+        check(all(90 <= d <= 150 for d in delays), "retry jitter for first backoff should stay near 120s")
+        yargs = build_ytdlp_args({"id": "h", "kind": "hls", "source": "https://example.com/a.m3u8", "dir": "/tmp",
+                                  "referer": "https://example.com/", "headers": ["Origin: https://example.com"],
+                                  "audio": False, "max_height": 720})
+        check(yargs[0] == "yt-dlp" and "https://example.com/a.m3u8" in yargs, "hls uses yt-dlp")
+        check("--referer" in yargs and "https://example.com/" in yargs, "hls referer missing")
+        check("--add-header" in yargs, "hls header missing")
+        check(not any("127.0.0.1:2081" in a for a in yargs), "hls must not get 2081 proxy")
+        gargs = build_gallery_args({"id": "g", "kind": "gallery", "source": "https://www.pinterest.com/pin/1/", "dir": "/tmp"})
+        check(gargs[0] == "gallery-dl" and "--destination" in gargs, "gallery-dl argv")
+        check(not any("127.0.0.1:2081" in a or a == "--proxy" for a in gargs), "gallery-dl must not get 2081 proxy")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    # Isolated-home tests for cookies import, rules, and subs (never touch the real tree).
+    tmp2 = tempfile.mkdtemp(prefix="aria-dl-selftest-home-")
+    saved = (BASE, JOBS, LOCK, COOKIES, WAKE)
+    try:
+        globals()["BASE"] = tmp2
+        globals()["JOBS"] = os.path.join(tmp2, "jobs")
+        globals()["LOCK"] = os.path.join(tmp2, ".tick.lock")
+        globals()["COOKIES"] = os.path.join(tmp2, "cookies", "youtube.txt")
+        globals()["WAKE"] = os.path.join(tmp2, ".retry-wake.json")
+        os.makedirs(globals()["JOBS"], exist_ok=True)
+        ckfile = os.path.join(tmp2, "sample-cookies.txt")
+        # A synthetic Netscape row for pinterest; this is a fake cookie used only in selftest.
+        with open(ckfile, "w", encoding="utf-8") as f:
+            f.write("# Netscape HTTP Cookie File\n")
+            f.write(".pinterest.com\tTRUE\t/\tTRUE\t1999999999\tsession\tsynthetic-selftest-value\n")
+        info = cookies_import(ckfile)
+        check(info.get("ok") and info.get("site") == "pinterest" and info.get("cookie_count") == 1, "cookies import failed")
+        dest = info.get("path")
+        check(dest and os.path.isfile(dest) and (os.stat(dest).st_mode & 0o777) == 0o600, "cookie file mode must be 0600")
+        dumped = json.dumps(info)
+        check("synthetic-selftest-value" not in dumped, "cookies import leaked cookie value")
+        rec, action = sub_add("https://www.youtube.com/@YouTube", name="YouTube", when="night")
+        check(action == "created" and rec.get("site") == "youtube", "sub add failed")
+        check(len(load_subs()) == 1, "sub list empty after add")
+        gone = sub_rm(rec["id"])
+        check(len(gone) == 1 and load_subs() == [], "sub rm failed")
+        # a non-channel URL must be rejected
+        try:
+            sub_add("https://example.com/")
+            check(False, "sub add accepted a non YouTube/Bilibili URL")
+        except ValueError:
+            pass
+        rules_data = {}
+        globals()  # keep
+        # rules functions use rules_path() which reads BASE
+        # set via dispatch-like calls
+        p = rules_path()
+        # save / load
+        save_rules({"youtube": {"max_height": 1080, "subtitles": "zh-Hans,en", "embed_thumbnail": True, "dir": "~/Downloads/{site}"}})
+        site, rule = rule_for("https://www.youtube.com/watch?v=aaaaaaaaaaa")
+        check(site == "youtube" and rule.get("max_height") == 1080, "rule_for youtube")
+        check(rule.get("dir", "").endswith("YouTube") or "youtube" in rule.get("dir", "").lower(), "dir template not expanded")
+        j = {"source": "https://www.youtube.com/watch?v=aaaaaaaaaaa", "dir": "~/Downloads", "kind": "media"}
+        apply_rules_to_job(j)
+        check(j.get("max_height") == 1080 and j.get("subtitles") == "zh-Hans,en", "apply_rules_to_job")
+        check(j.get("embed_thumbnail") is True, "embed_thumbnail not applied")
+        plist = render_sub_plist(3)
+        check(SUB_PLIST_LABEL in plist and "StartCalendarInterval" in plist and "<integer>3</integer>" in plist, "sub plist render")
+        check("com.damomind.aria-dl</string>" not in plist, "sub plist must not mention the existing tick agent")
+    finally:
+        globals()["BASE"], globals()["JOBS"], globals()["LOCK"], globals()["COOKIES"], globals()["WAKE"] = saved
+        shutil.rmtree(tmp2, ignore_errors=True)
+    return errors
+
+SITE_HOSTS = (
+    ("youtube", YOUTUBE_HOSTS),
+    ("bilibili", BILIBILI_HOSTS),
+    ("instagram", re.compile(r"^https?://([\w-]+\.)*(instagram\.com|instagr\.am)(/|$)", re.I)),
+    ("x", re.compile(r"^https?://([\w-]+\.)*(x\.com|twitter\.com)(/|$)", re.I)),
+    ("pinterest", re.compile(r"^https?://([\w-]+\.)*(pinterest\.[a-z.]+|pin\.it)(/|$)", re.I)),
+)
+COOKIE_SITE_ALIASES = {"twitter": "x", "yt": "youtube", "ig": "instagram", "pin": "pinterest", "bili": "bilibili"}
+COOKIE_DOMAIN_SITE = (
+    ("youtube.com", "youtube"), ("youtu.be", "youtube"),
+    ("instagram.com", "instagram"), ("instagr.am", "instagram"),
+    ("x.com", "x"), ("twitter.com", "x"),
+    ("pinterest.com", "pinterest"),
+    ("bilibili.com", "bilibili"), ("b23.tv", "bilibili"),
+)
+RULE_KEYS = ("max_height", "audio_only", "audio_format", "subtitles", "embed_thumbnail", "embed_metadata", "dir")
+RQBIT_PROG = re.compile(r"(?i)(?:progress|downloaded)[:\s]+([\d.]+)\s*%")
+GDL_DEST = re.compile(r"^#?\s*(?:.*\s)?(?:=>|->)\s*(.+)$")
+SUB_PLIST_LABEL = "com.damomind.aria-dl-sub"
+SUB_HOUR_DEFAULT = 3
+STALL_TIMEOUT_DEFAULT = 1200
+BT_METADATA_TIMEOUT_DEFAULT = 600
+SUB_AGENT_PLIST = "com.damomind.aria-dl-sub.plist"
+LOCAL_YT_PROXY = re.compile(r"^https?://(127\.0\.0\.1|localhost):2081(/|$)", re.I)
+
+def cookies_dir():
+    return os.path.join(BASE, "cookies")
+
+def rules_path():
+    return os.path.join(BASE, "rules.json")
+
+def subs_path():
+    return os.path.join(BASE, "subs.json")
+
+def sub_archive_path():
+    return os.path.join(BASE, "sub-archive.txt")
+
+
+def site_of(src):
+    src = src or ""
+    for name, pat in SITE_HOSTS:
+        if pat.match(src):
+            return name
+    return "default"
+
+def normalize_cookie_site(name):
+    if not name:
+        return None
+    key = str(name).strip().lower()
+    key = COOKIE_SITE_ALIASES.get(key, key)
+    if re.match(r"^[a-z0-9_-]+$", key):
+        return key
+    return None
+
+def cookie_file_for_site(site):
+    site = normalize_cookie_site(site)
+    if not site:
+        return None
+    return os.path.join(cookies_dir(), site + ".txt")
+
+def cookie_file_for_source(src, fallback=True):
+    site = site_of(src)
+    path = cookie_file_for_site(site)
+    if path and os.path.isfile(path):
+        return path
+    if fallback and site == "youtube" and os.path.isfile(COOKIES):
+        return COOKIES
+    return None
+
+def infer_sites_from_rows(rows):
+    found = set()
+    for r in rows:
+        dom = (r.get("domain") or "").lstrip(".").lower()
+        for suffix, site in COOKIE_DOMAIN_SITE:
+            if dom == suffix or dom.endswith("." + suffix):
+                found.add(site)
+                break
+    return sorted(found)
+
+def write_site_cookie_file(site, text):
+    dest = cookie_file_for_site(site)
+    if not dest:
+        raise ValueError("invalid site name")
+    parent = os.path.dirname(dest)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+    tmp = dest + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+        os.chmod(dest, 0o600)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return dest
+
+def cookies_import(path, site=None):
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(path):
+        raise ValueError("cookie file not found")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+    except OSError as e:
+        raise ValueError("cannot read cookie file") from e
+    rows = parse_netscape(raw)
+    if not rows:
+        raise ValueError("no valid Netscape cookie rows in file")
+    if site:
+        dest_site = normalize_cookie_site(site)
+        if not dest_site:
+            raise ValueError("invalid --site (use youtube, instagram, x, pinterest, bilibili, or a short name)")
+    else:
+        inferred = infer_sites_from_rows(rows)
+        if len(inferred) == 1:
+            dest_site = inferred[0]
+        elif not inferred:
+            raise ValueError("could not infer site from cookie domains; pass --site")
+        else:
+            raise ValueError("cookie file has multiple sites (%s); pass --site" % ", ".join(inferred))
+    dest = write_site_cookie_file(dest_site, netscape_text(rows))
+    return {
+        "ok": True,
+        "site": dest_site,
+        "path": dest,
+        "cookie_count": len(rows),
+        "login": login_present(rows),
+    }
+
+def load_rules():
+    try:
+        with open(rules_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, UnicodeError):
+        return {}
+
+def save_rules(data):
+    os.makedirs(BASE, mode=0o700, exist_ok=True)
+    tmp = rules_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, rules_path())
+
+def coerce_rule_value(key, value):
+    if key in ("embed_thumbnail", "embed_metadata", "audio_only"):
+        if isinstance(value, bool):
+            return value
+        s = str(value).strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+        raise ValueError("%s must be true or false" % key)
+    if key == "max_height":
+        return int(value)
+    if key in ("audio_format", "subtitles", "dir"):
+        return str(value).strip()
+    raise ValueError("unknown rule key")
+
+def rule_for(src, explicit_dir=None):
+    rules = load_rules()
+    merged = {}
+    if isinstance(rules.get("default"), dict):
+        merged.update(rules.get("default"))
+    site = site_of(src)
+    if site != "default" and isinstance(rules.get(site), dict):
+        merged.update(rules.get(site))
+    if explicit_dir:
+        merged["dir"] = explicit_dir
+    elif merged.get("dir"):
+        merged["dir"] = expand_dir_template(merged["dir"], site)
+    return site, merged
+
+def expand_dir_template(template, site):
+    s = str(template)
+    s = s.replace("{site}", site or "default")
+    s = s.replace("{platform}", site or "default")
+    return s
+
+def apply_rules_to_job(j, overwrite=False):
+    site, rules = rule_for(j.get("source") or "", None)
+    j["site"] = site
+    if not rules:
+        return j
+    if (overwrite or not j.get("max_height")) and rules.get("max_height"):
+        j["max_height"] = int(rules["max_height"])
+    if overwrite or not j.get("audio"):
+        if rules.get("audio_only"):
+            j["audio"] = True
+    if rules.get("audio_format") and (overwrite or not j.get("audio_format")):
+        j["audio_format"] = rules["audio_format"]
+    if rules.get("subtitles") and (overwrite or not j.get("subtitles")):
+        j["subtitles"] = rules["subtitles"]
+    if "embed_thumbnail" in rules and (overwrite or "embed_thumbnail" not in j):
+        j["embed_thumbnail"] = bool(rules["embed_thumbnail"])
+    if "embed_metadata" in rules and (overwrite or "embed_metadata" not in j):
+        j["embed_metadata"] = bool(rules["embed_metadata"])
+    if rules.get("dir") and (overwrite or not j.get("dir") or j.get("dir") == "~/Downloads"):
+        j["dir"] = rules["dir"]
+    return j
+
+def cfg_int(key, default):
+    cfg = load_config()
+    raw = cfg.get(key)
+    try:
+        n = int(raw)
+        if n >= 0:
+            return n
+    except (TypeError, ValueError):
+        pass
+    env = os.environ.get("ARIA_DL_" + key.upper())
+    try:
+        if env is not None:
+            n = int(env)
+            if n >= 0:
+                return n
+    except (TypeError, ValueError):
+        pass
+    return int(default)
+
+def bt_metadata_timeout():
+    return cfg_int("bt_metadata_timeout", BT_METADATA_TIMEOUT_DEFAULT)
+
+def stall_timeout():
+    return cfg_int("stall_timeout", STALL_TIMEOUT_DEFAULT)
+
+def is_local_youtube_proxy(url):
+    if not url:
+        return False
+    text = url if "://" in url else "http://" + url
+    return bool(LOCAL_YT_PROXY.match(text) or re.search(r"127\.0\.0\.1:2081", text or ""))
+
+def job_proxy(j):
+    """Only YouTube media jobs may use 127.0.0.1:2081. BT/gallery/HLS never get that proxy."""
+    if is_bt_job(j) or (j.get("kind") or "") in ("magnet", "torrent"):
+        return None
+    proxy = resolved_proxy(j)
+    if not proxy:
+        return None
+    if is_youtube(j.get("source") or ""):
+        return proxy
+    if is_local_youtube_proxy(proxy):
+        return None
+    # a non-YouTube general proxy is allowed only if it is not the local 2081 hop
+    if j.get("kind") in ("media", "hls") and is_youtube(j.get("source") or ""):
+        return proxy
+    return None
+
+def parse_started_ts(j):
+    ts = j.get("started_ts")
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    stamp = j.get("started")
+    if stamp:
+        try:
+            return datetime.datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").timestamp()
+        except Exception:
+            pass
+    return None
+
+def has_bt_metadata(j):
+    prog = progress(j) or {}
+    total = prog.get("total")
+    if total and total != "0B":
+        return True
+    if isinstance(prog.get("percent"), int) and prog.get("percent") > 0:
+        return True
+    text = recent_log(j["id"])
+    if re.search(r"FILE: (?!\[MEMORY\]\[METADATA\])\S", text):
+        return True
+    if ".torrent" in text and "Download complete" in text:
+        return True
+    return False
+
+def progress_signature(j):
+    p = progress(j) or {}
+    return (p.get("percent"), p.get("done"), p.get("total"), p.get("speed"))
+
+def maybe_rqbit_fallback(j):
+    """If aria2 is still stuck on magnet metadata after N minutes, retry with rqbit. Never uses a proxy."""
+    if not is_bt_job(j) or j.get("state") != "running":
+        return False
+    if (j.get("engine") or "aria2") == "rqbit":
+        return False
+    if j.get("rqbit_attempted"):
+        return False
+    started = parse_started_ts(j)
+    if started is None:
+        return False
+    if time.time() - started < bt_metadata_timeout():
+        return False
+    if has_bt_metadata(j):
+        return False
+    if not tool_ok("rqbit"):
+        return False
+    j["engine"] = "rqbit"
+    j["rqbit_attempted"] = True
+    j["last_error"] = "aria2_no_metadata"
+    stop(j, "queued")
+    j["engine"] = "rqbit"
+    j["rqbit_attempted"] = True
+    j["state"] = "queued"
+    j["last_error"] = "aria2_no_metadata"
+    save(j)
+    return True
+
+def maybe_mark_stalled(j):
+    if j.get("state") != "running":
+        return False
+    # BT metadata wait is handled by rqbit fallback, not generic stall.
+    if is_bt_job(j) and not has_bt_metadata(j):
+        return False
+    sig = progress_signature(j)
+    prev = j.get("progress_sig")
+    moved = sig != tuple(prev) if isinstance(prev, list) else sig != prev
+    p = progress(j) or {}
+    speed = (p.get("speed") or "")
+    moving = bool(speed) and not str(speed).startswith("0") and speed not in ("0B/s", "0KiB/s", "Unknown B/s")
+    now_ts = time.time()
+    if moved or moving:
+        j["progress_sig"] = list(sig)
+        j["progress_sig_ts"] = now_ts
+        save(j)
+        return False
+    marked = j.get("progress_sig_ts")
+    if not isinstance(marked, (int, float)):
+        j["progress_sig"] = list(sig)
+        j["progress_sig_ts"] = now_ts
+        save(j)
+        return False
+    if now_ts - marked < stall_timeout():
+        return False
+    j["last_error"] = "stalled"
+    save(j)
+    # stop first (persists paused-like), then convert to retrying
+    stop(j, "retrying")
+    limit = retry_limit(j)
+    count = int(j.get("retry_count") or 0)
+    j["max_retries"] = limit
+    if limit > 0 and count < limit:
+        count += 1
+        delay = retry_delay(count)
+        ts = time.time() + delay
+        j.update(retry_count=count, next_retry_ts=ts, state="retrying", last_error="stalled",
+                 next_retry_at=datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
+                 pid=None)
+        save(j)
+        return True
+    j.update(retry_count=count, next_retry_ts=None, next_retry_at=None, state="failed", last_error="stalled", pid=None)
+    save(j)
+    return True
+
+def media_cookie_args(j, tool="yt-dlp"):
+    """Return argv fragment. Never includes cookie values."""
+    use_file = bool(j.get("cookies_use_file"))
+    if use_file:
+        j["cookies_use_file"] = False
+    browser = None if use_file else browser_for(j)
+    args = []
+    if tool == "yt-dlp" and browser:
+        args += ["--cookies-from-browser", browser]
+        return args
+    path = cookie_file_for_source(j.get("source") or "")
+    if path and os.path.isfile(path):
+        args += ["--cookies", path]
+    elif tool == "yt-dlp" and os.path.isfile(COOKIES) and is_youtube(j.get("source") or ""):
+        args += ["--cookies", COOKIES]
+    return args
+
+def header_args_ytdlp(j):
+    args = []
+    if j.get("referer"):
+        args += ["--referer", str(j["referer"])]
+    for h in (j.get("headers") or []):
+        h = str(h).strip()
+        if h:
+            args += ["--add-header", h]
+    return args
+
+def ytdlp_format_args(j):
+    args = []
+    if j.get("audio"):
+        fmt = j.get("audio_format") or "m4a"
+        args += ["-x", "--audio-format", fmt]
+    else:
+        args += ["-f", "bv*[height<=?%s]+ba/b" % (j.get("max_height") or 1080), "--merge-output-format", "mp4"]
+    if j.get("embed_metadata", True):
+        args += ["--embed-metadata"]
+    if j.get("embed_thumbnail"):
+        args += ["--embed-thumbnail"]
+    subs = (j.get("subtitles") or "").strip()
+    if subs:
+        args += ["--write-subs", "--sub-langs", subs, "--embed-subs"]
+    return args
+
+def build_ytdlp_args(j):
+    dest = os.path.join(os.path.expanduser(j["dir"]), "%(title).150B [%(id)s].%(ext)s")
+    args = ["yt-dlp", "--newline", "--continue", "--no-overwrites",
+            "--retries", "5", "--fragment-retries", "5", "--retry-sleep", "exp=1:30",
+            "-o", dest]
+    args += ytdlp_format_args(j)
+    if j.get("limit"):
+        args += ["-r", j["limit"]]
+    args += media_cookie_args(j, "yt-dlp")
+    proxy = job_proxy(j)
+    if proxy and proxy_reachable(proxy):
+        args += ["--proxy", proxy]
+        j["proxy_used"] = proxy_hostport(proxy)
+    else:
+        if proxy:
+            with open(os.path.join(jdir(j["id"]), "aria2.log"), "a", encoding="utf-8") as log:
+                log.write("proxy unreachable, falling back to direct\n")
+        j["proxy_used"] = None
+    args += header_args_ytdlp(j)
+    args.append(j["source"])
+    return args
+
+def build_gallery_args(j):
+    dest = os.path.expanduser(j["dir"])
+    args = ["gallery-dl", "--destination", dest, "--no-mtime"]
+    args += media_cookie_args(j, "gallery-dl")
+    # Never attach the YouTube 127.0.0.1:2081 proxy to gallery-dl.
+    if j.get("limit"):
+        # gallery-dl has no universal -r; skip quietly
+        pass
+    if j.get("referer"):
+        # not a standard flag across extractors; skip rather than invent
+        pass
+    args.append(j["source"])
+    j["proxy_used"] = None
+    return args
+
+def build_rqbit_args(j):
+    dest = os.path.expanduser(j["dir"])
+    # Apache-2.0 rqbit CLI. Never pass --socks-url / any proxy.
+    args = ["rqbit", "download", "--overwrite", "-o", dest]
+    src = j.get("local_torrent") or j.get("source")
+    args.append(src)
+    j["proxy_used"] = None
+    j["engine"] = "rqbit"
+    return args
+
+def load_subs():
+    try:
+        with open(subs_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data["items"]
+        return []
+    except (OSError, ValueError, UnicodeError):
+        return []
+
+def save_subs(items):
+    os.makedirs(BASE, mode=0o700, exist_ok=True)
+    tmp = subs_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"items": items}, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, subs_path())
+
+def sub_id_for(url):
+    return hashlib.sha1(url.encode()).hexdigest()[:8]
+
+def is_sub_url(url):
+    return bool(YOUTUBE_HOSTS.match(url) or BILIBILI_HOSTS.match(url))
+
+def sub_add(url, name=None, when="now"):
+    url = (url or "").strip()
+    if not is_sub_url(url):
+        raise ValueError("only YouTube or Bilibili channel/playlist URLs can be subscribed")
+    items = load_subs()
+    sid = sub_id_for(url)
+    for it in items:
+        if it.get("id") == sid or it.get("url") == url:
+            return it, "exists"
+    rec = {"id": sid, "url": url, "name": name or url, "when": when or "now",
+           "site": site_of(url), "created": now()}
+    items.append(rec)
+    save_subs(items)
+    return rec, "created"
+
+def sub_rm(token):
+    items = load_subs()
+    keep, removed = [], []
+    for it in items:
+        if it.get("id") == token or it.get("url") == token or (it.get("id") or "").startswith(token):
+            removed.append(it)
+        else:
+            keep.append(it)
+    if not removed:
+        return []
+    save_subs(keep)
+    return removed
+
+def archive_has(line):
+    path = sub_archive_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            return line in {x.strip() for x in f if x.strip()}
+    except OSError:
+        return False
+
+def archive_add(line):
+    path = sub_archive_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+def sub_entries(url, limit=30):
+    """List recent playlist items with yt-dlp. Cookie/proxy values are never returned."""
+    args = ["yt-dlp", "--flat-playlist", "--dump-json", "--skip-download",
+            "--playlist-end", str(limit), "--no-warnings", url]
+    # YouTube may use the local proxy; others must not.
+    proxy = job_proxy({"kind": "media", "source": url, "proxy": None})
+    if proxy and proxy_reachable(proxy):
+        args[1:1] = ["--proxy", proxy]
+    ck = cookie_file_for_source(url)
+    if ck:
+        args[1:1] = ["--cookies", ck]
+    proc = run_cmd(args)
+    rows = []
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        vid = obj.get("id") or obj.get("url")
+        title = obj.get("title") or vid
+        webpage = obj.get("webpage_url") or obj.get("url") or url
+        ie = (obj.get("ie_key") or obj.get("extractor_key") or site_of(url) or "video").lower()
+        if vid:
+            rows.append({"id": str(vid), "title": title, "url": webpage, "ie": ie})
+    return rows, proc.returncode
+
+def archive_key(entry):
+    ie = entry.get("ie") or "youtube"
+    if "bili" in ie:
+        prefix = "bilibili"
+    elif "youtu" in ie or site_of(entry.get("url") or "") == "youtube":
+        prefix = "youtube"
+    else:
+        prefix = re.sub(r"[^a-z0-9]+", "", ie) or "video"
+    return "%s %s" % (prefix, entry["id"])
+
+def sub_fetch(dry_run=False, limit=30):
+    results = []
+    for sub in load_subs():
+        url = sub.get("url")
+        rec = {"id": sub.get("id"), "url": url, "name": sub.get("name"), "new": [], "error": None}
+        try:
+            entries, rc = sub_entries(url, limit=limit)
+            if rc != 0 and not entries:
+                rec["error"] = "fetch_failed"
+            for ent in entries:
+                key = archive_key(ent)
+                if archive_has(key):
+                    continue
+                rec["new"].append({"id": ent["id"], "title": ent["title"], "url": ent["url"]})
+                if not dry_run:
+                    class Opt:
+                        pass
+                    o = Opt()
+                    o.media = True
+                    o.dir = "~/Downloads"
+                    o.when = sub.get("when") or "now"
+                    o.name = ent["title"]
+                    o.limit = None
+                    o.audio = False
+                    o.max_height = None
+                    o.retries = DEFAULT_RETRIES
+                    o.cookies_from_browser = None
+                    o.proxy = None
+                    o.no_proxy = False
+                    o.referer = None
+                    o.header = None
+                    add_one(ent["url"] if str(ent["url"]).startswith("http") else
+                            ("https://www.youtube.com/watch?v=" + ent["id"]), o, label=ent["title"])
+                    archive_add(key)
+        except Exception as e:
+            rec["error"] = redact(str(e))
+        results.append(rec)
+    if not dry_run:
+        # start whatever was queued, if slots are free
+        tick()
+    return results
+
+def launch_agent_dir():
+    return os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents")
+
+def sub_plist_path():
+    return os.path.join(launch_agent_dir(), SUB_AGENT_PLIST)
+
+def existing_launch_agents():
+    d = launch_agent_dir()
+    try:
+        return sorted(os.listdir(d))
+    except OSError:
+        return []
+
+def render_sub_plist(hour=SUB_HOUR_DEFAULT):
+    me = os.path.realpath(__file__)
+    log = os.path.join(BASE, "sub-fetch.log")
+    hour = int(hour)
+    # Keep this file tiny and unique to our label. Do not touch other agents.
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>%s</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>%s</string>
+        <string>sub</string>
+        <string>fetch</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>%d</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>%s</string>
+    <key>StandardErrorPath</key>
+    <string>%s</string>
+    <key>RunAtLoad</key>
+    <false/>
+</dict>
+</plist>
+""" % (SUB_PLIST_LABEL, me, hour, log, log)
+
+def sub_install_agent(hour=None):
+    hour = SUB_HOUR_DEFAULT if hour is None else int(hour)
+    others = existing_launch_agents()
+    protected = [n for n in others if n != SUB_AGENT_PLIST]
+    os.makedirs(launch_agent_dir(), exist_ok=True)
+    body = render_sub_plist(hour)
+    dest = sub_plist_path()
+    tmp = dest + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(body)
+    os.replace(tmp, dest)
+    uid = os.getuid()
+    label = "gui/%s/%s" % (uid, SUB_PLIST_LABEL)
+    # Load only our label. Never bootout/unload anything else.
+    subprocess.run(["launchctl", "bootout", label], capture_output=True, text=True)
+    proc = subprocess.run(["launchctl", "bootstrap", "gui/%s" % uid, dest], capture_output=True, text=True)
+    after = existing_launch_agents()
+    return {
+        "ok": proc.returncode == 0 or "Already exists" in ((proc.stderr or "") + (proc.stdout or "")),
+        "plist": dest,
+        "label": SUB_PLIST_LABEL,
+        "hour": hour,
+        "untouched": protected,
+        "agents_after": after,
+        "message": "nightly fetch at %02d:00" % hour,
+    }
+
+def cookies_status_all():
+    """Counts only; never names or values."""
+    info = cookies_status()
+    others = []
+    try:
+        names = os.listdir(cookies_dir())
+    except OSError:
+        names = []
+    for name in sorted(names):
+        if not name.endswith(".txt"):
+            continue
+        site = name[:-4]
+        path = os.path.join(cookies_dir(), name)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                rows = parse_netscape(f.read())
+            st = os.stat(path)
+            others.append({
+                "site": site,
+                "path": path,
+                "exists": True,
+                "cookie_count": len(rows),
+                "login": login_present(rows),
+                "mtime": int(st.st_mtime),
+                "mode": oct(st.st_mode & 0o777),
+            })
+        except OSError:
+            continue
+    info["sites"] = others
+    return info
+
+
 def start(j):
-    need = "yt-dlp" if j["kind"] == "media" else "aria2c"
+    apply_rules_to_job(j, overwrite=False)
+    kind = j.get("kind") or ""
+    engine = j.get("engine") or "aria2"
+    if kind in ("media", "hls"):
+        need = "yt-dlp"
+    elif kind == "gallery":
+        need = "gallery-dl"
+    elif engine == "rqbit" and is_bt_job(j):
+        need = "rqbit"
+    else:
+        need = "aria2c"
     if not tool_ok(need):
         mark_dependency(j, need)
         return
     d = jdir(j["id"]); os.makedirs(os.path.expanduser(j["dir"]), exist_ok=True)
     ec = os.path.join(d, "exitcode")
     if os.path.exists(ec): os.remove(ec)
-    if j["kind"] == "media":
-        args = ["yt-dlp", "--newline", "--continue", "--no-overwrites", "--embed-metadata",
-                "--retries", "5", "--fragment-retries", "5", "--retry-sleep", "exp=1:30",
-                "-o", os.path.join(os.path.expanduser(j["dir"]), "%(title).150B [%(id)s].%(ext)s")]
-        if j.get("audio"): args += ["-x", "--audio-format", "m4a"]
-        else: args += ["-f", "bv*[height<=?%s]+ba/b" % (j.get("max_height") or 1080), "--merge-output-format", "mp4"]
-        if j.get("limit"): args += ["-r", j["limit"]]
-        use_file = bool(j.get("cookies_use_file"))
-        if use_file: j["cookies_use_file"] = False
-        browser = None if use_file else browser_for(j)
-        if browser: args += ["--cookies-from-browser", browser]
-        elif os.path.exists(COOKIES): args += ["--cookies", COOKIES]
-        proxy = resolved_proxy(j)
-        if proxy and proxy_reachable(proxy):
-            args += ["--proxy", proxy]
-            j["proxy_used"] = proxy_hostport(proxy)
-        else:
-            if proxy:
-                with open(os.path.join(d, "aria2.log"), "a", encoding="utf-8") as log:
-                    log.write("proxy unreachable, falling back to direct\n")
-            j["proxy_used"] = None
-        args.append(j["source"])
-        return launch(j, d, args)
+    if kind in ("media", "hls"):
+        return launch(j, d, build_ytdlp_args(j))
+    if kind == "gallery":
+        return launch(j, d, build_gallery_args(j))
+    if engine == "rqbit" and is_bt_job(j):
+        return launch(j, d, build_rqbit_args(j))
     args = ["aria2c", "--continue=true", "--summary-interval=60", "--console-log-level=notice",
             "-d", os.path.expanduser(j["dir"])]
     if j["kind"] in ("magnet", "torrent") or j["source"].endswith(".torrent"):
-        tr = ""
-        try: tr = subprocess.run(["curl", "-fsSL", "--max-time", "20", TRACKERS_URL], capture_output=True, text=True).stdout.strip()
-        except Exception: pass
-        if tr: args.append("--bt-tracker=" + tr)
+        extra = j.get("aria2_options") or []
+        if isinstance(extra, str): extra = [extra]
+        extra = [str(x) for x in extra if str(x).strip()]
+        built, trackers = apply_bt_defaults(j, d, persist=True)
+        if trackers:
+            args.append("--bt-tracker=" + ",".join(trackers))
         args += ["--enable-dht=true", "--enable-peer-exchange=true", "--bt-enable-lpd=true",
                  "--peer-id-prefix=-TR2770-", "--user-agent=Transmission/2.77", "--peer-agent=Transmission/2.77",
                  "--bt-max-peers=100", "--seed-time=0", "--bt-save-metadata=true", "--follow-torrent=true"]
+        args += built
+        have = {a.split("=", 1)[0] for a in args if a.startswith("--")}
+        for a in extra:
+            k = a.split("=", 1)[0]
+            if k not in have and not k.startswith("--rpc-secret"):
+                args.append(a)
+                have.add(k)
+        save(j)
     else:
         args += ["-x8", "-s8", "-k1M", "--max-tries=0", "--retry-wait=30"]
     if j.get("limit"): args.append("--max-overall-download-limit=" + j["limit"])
@@ -682,20 +2188,71 @@ def launch(j, d, args):
                      next_retry_ts=None, next_retry_at=None)
             save(j)
         return
-    j.update(state="running", pid=p.pid, started=now()); save(j)
+    j.update(state="running", pid=p.pid, started=now(), started_ts=time.time()); save(j)
+
+def signal_pid(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except Exception:
+        try:
+            os.kill(pid, sig)
+        except Exception:
+            pass
+
+def job_aria2c_pids(job_id):
+    job_dir = os.path.abspath(jdir(job_id))
+    found, seen = [], set()
+    try:
+        procs = list_aria2c_procs()
+    except Exception:
+        procs = []
+    for proc in procs:
+        pid = proc.get("pid")
+        if not pid or pid in seen:
+            continue
+        cwd = proc.get("cwd") or ""
+        cmd = proc.get("cmd") or ""
+        same = False
+        try:
+            if cwd and os.path.abspath(cwd) == job_dir:
+                same = True
+        except Exception:
+            pass
+        if (os.sep + "jobs" + os.sep + job_id) in (cwd or cmd):
+            same = True
+        if same:
+            seen.add(pid); found.append(pid)
+    return found
 
 def stop(j, newstate):
+    """Stop a job and persist the new state first so a dying wrapper's tick cannot relaunch it.
+    Also signals aria2c processes whose cwd is this job dir, not only the shell pid in job.json."""
     pid = j.get("pid")
-    if pid and alive(pid):
-        try: os.killpg(pid, signal.SIGINT)   # aria2 saves .aria2 control file on SIGINT
-        except Exception: pass
-        for _ in range(30):
-            if not alive(pid): break
-            time.sleep(1)
-        if alive(pid):
-            try: os.killpg(pid, signal.SIGKILL)
-            except Exception: pass
-    j.update(state=newstate, pid=None); save(j)
+    j.update(state=newstate, pid=None)
+    if newstate == "paused":
+        j["next_retry_ts"] = j["next_retry_at"] = None
+    save(j)  # must precede signals; the wrapper runs `aria-dl tick` on exit
+    targets, seen = [], set()
+    for p in ([pid] if pid else []) + job_aria2c_pids(j.get("id")):
+        try:
+            p = int(p)
+        except (TypeError, ValueError):
+            continue
+        if p and p not in seen and alive(p):
+            seen.add(p); targets.append(p)
+    for p in targets:
+        signal_pid(p, signal.SIGINT)  # aria2 saves the .aria2 control file on SIGINT
+    for _ in range(30):
+        if not any(alive(p) for p in targets):
+            break
+        time.sleep(1)
+    for p in targets:
+        if alive(p):
+            signal_pid(p, signal.SIGKILL)
+    # one extra sweep for a child that outlived its session leader
+    for p in job_aria2c_pids(j.get("id")):
+        if alive(p):
+            signal_pid(p, signal.SIGKILL)
 
 def view(j):
     v = {k: j.get(k) for k in ("id", "name", "kind", "source", "dir", "when", "state", "created", "started", "ended", "exit_code")}
@@ -779,6 +2336,11 @@ def tick():
         fcntl.flock(lf, fcntl.LOCK_EX)
         jobs = all_jobs()
         night = None
+        for j in jobs:
+            if j.get("state") == "running":
+                maybe_rqbit_fallback(j)
+                maybe_mark_stalled(j)
+        jobs = all_jobs()
         for j in jobs:
             if j["state"] == "running" and j["when"] == "night":
                 if night is None: night = night_ok()
@@ -905,9 +2467,12 @@ def add_one(raw_src, o, label=None):
             j["cookies_from_browser"] = o.cookies_from_browser.strip()
         if o.no_proxy: j["proxy"] = "none"
         elif o.proxy is not None: j["proxy"] = o.proxy.strip()
+        if getattr(o, "referer", None): j["referer"] = o.referer
+        if getattr(o, "header", None): j["headers"] = list(o.header)
         j.update(when=o.when, dir=o.dir, limit=o.limit or j.get("limit"),
                  audio=o.audio or j.get("audio"), max_height=o.max_height or j.get("max_height"),
                  max_retries=o.retries, state="queued")
+        apply_rules_to_job(j, overwrite=False)
         save(j)
         return j["id"], "requeued"
     os.makedirs(jdir(i), exist_ok=True)
@@ -921,9 +2486,13 @@ def add_one(raw_src, o, label=None):
          "name": label or default_name, "retry_count": 0, "max_retries": o.retries,
          "next_retry_ts": None, "next_retry_at": None, "cookies_from_browser": browser,
          "proxy": proxy_val,
+         "referer": (getattr(o, "referer", None) or None),
+         "headers": list(getattr(o, "header", None) or []),
+         "engine": "aria2" if k in ("magnet", "torrent") else None,
          "state": "queued", "created": now(), "created_ts": time.time(), "pid": None}
     if k == "torrent":
         lt = os.path.join(jdir(i), "source.torrent"); shutil.copy(src, lt); j["local_torrent"] = lt
+    apply_rules_to_job(j, overwrite=False)
     save(j)
     return j["id"], "created"
 
@@ -960,9 +2529,12 @@ def build_parser():
                    help="yt-dlp browser name, e.g. chrome or 'chrome:Profile 1' (never cookie values)")
     a.add_argument("--proxy", help="yt-dlp proxy URL for this media job only; does not change the system proxy")
     a.add_argument("--no-proxy", action="store_true", help="do not use a proxy for this job")
+    a.add_argument("--referer", help="Referer header for media/HLS jobs (yt-dlp)")
+    a.add_argument("--header", action="append", dest="header", help="extra HTTP header for media/HLS (repeatable)")
     sp.add_parser("list", parents=[common], help="list jobs")
-    stt = sp.add_parser("status", parents=[common], help="show jobs; --wait blocks until complete or failed")
-    stt.add_argument("ids", nargs="+")
+    sp.add_parser("ps", parents=[common], help="show running jobs, including orphan aria2c processes")
+    stt = sp.add_parser("status", parents=[common], help="show jobs (no IDs: same as ps); --wait blocks until complete or failed")
+    stt.add_argument("ids", nargs="*")
     stt.add_argument("--wait", action="store_true", help="block until complete or failed")
     stt.add_argument("--timeout", type=float, help="seconds to wait (0 checks once). Implies --wait")
     pa = sp.add_parser("pause", parents=[common], help="pause jobs, or all")
@@ -973,8 +2545,11 @@ def build_parser():
     rm.add_argument("ids", nargs="+", help="job ids and/or selectors: failed, complete")
     g = sp.add_parser("log", parents=[common], help="show a job log with secrets redacted")
     g.add_argument("id"); g.add_argument("-n", type=int, default=20)
-    ck = sp.add_parser("cookies", help="import or inspect the YouTube cookie file")
+    ck = sp.add_parser("cookies", help="import a Netscape cookies.txt, or inspect cookie files (values are never printed)")
     csp = ck.add_subparsers(dest="cookies_cmd", required=True, parser_class=Parser)
+    cimp = csp.add_parser("import", parents=[common], help="copy a Netscape cookies.txt into aria-dl (mode 0600); values are never printed")
+    cimp.add_argument("file", help="path to a cookies.txt")
+    cimp.add_argument("--site", help="youtube, instagram, x, pinterest, bilibili, or a short name")
     rf = csp.add_parser("refresh", parents=[common], help="copy YouTube cookies from a browser into the local file")
     rf.add_argument("--browser", help="auto (default) or chrome|brave|edge|firefox|safari|vivaldi, optional :PROFILE")
     csp.add_parser("status", parents=[common], help="cookie file age and counts; values are never printed")
@@ -986,8 +2561,31 @@ def build_parser():
     fg.add_argument("key", nargs="?")
     fu = fsp.add_parser("unset", parents=[common], help="remove a key")
     fu.add_argument("key")
+    sub = sp.add_parser("sub", help="YouTube/Bilibili channel subscriptions")
+    ssp = sub.add_subparsers(dest="sub_cmd", required=True, parser_class=Parser)
+    sa = ssp.add_parser("add", parents=[common], help="watch a YouTube or Bilibili channel")
+    sa.add_argument("url")
+    sa.add_argument("--name")
+    sa.add_argument("--when", choices=["now", "night"], default="now")
+    ssp.add_parser("list", parents=[common], help="list subscriptions")
+    sr = ssp.add_parser("rm", parents=[common], help="remove a subscription by id or URL")
+    sr.add_argument("id")
+    sf = ssp.add_parser("fetch", parents=[common], help="fetch new items (LaunchAgent calls this)")
+    sf.add_argument("--dry-run", action="store_true", help="list new items without queueing downloads")
+    sia = ssp.add_parser("install-agent", parents=[common], help="install a 03:00 LaunchAgent; does not change existing agents")
+    sia.add_argument("--hour", type=int, default=3)
+    ru = sp.add_parser("rules", help="per-site download rules (quality, audio, subs, folder)")
+    rsp = ru.add_subparsers(dest="rules_cmd", required=True, parser_class=Parser)
+    rg = rsp.add_parser("get", parents=[common], help="show rules for one site, or all")
+    rg.add_argument("site", nargs="?")
+    rs = rsp.add_parser("set", parents=[common], help="set a rule: max_height, audio_only, audio_format, subtitles, embed_thumbnail, embed_metadata, dir")
+    rs.add_argument("site"); rs.add_argument("key"); rs.add_argument("value")
+    rsu = rsp.add_parser("unset", parents=[common], help="remove one key, or a whole site")
+    rsu.add_argument("site"); rsu.add_argument("key", nargs="?")
+    sp.add_parser("selftest", parents=[common], help="dry-run checks for BT defaults, routing, cookies, rules, and ps")
     sp.add_parser("tick", parents=[common], help="start queued jobs (used by the scheduler)")
-    sp.add_parser("version", parents=[common], help="version and whether aria2c, yt-dlp, and ffmpeg are on PATH")
+    sp.add_parser("help", parents=[common], help="show where the usage guide (README) lives")
+    sp.add_parser("version", parents=[common], help="version and whether aria2c, yt-dlp, ffmpeg, gallery-dl, and rqbit are on PATH")
     sp.add_parser("schema", parents=[common], help="JSON schema for results and exit codes")
     sp.add_parser("tools", parents=[common], help="JSON tool definitions for function calling or an MCP wrapper")
     return ap
@@ -1078,6 +2676,8 @@ def tool_list():
         _tool("cookies_refresh", "Import YouTube and Google cookies from a local browser into the cookie file. May raise an operating-system permission dialog. Does not print cookie values.",
               {"browser": _str("auto, or chrome, brave, edge, firefox, safari, vivaldi, with an optional :PROFILE.")},
               [], ["cookies", "refresh"], [], {"browser": "--browser"}),
+        _tool("ps", "List every running download, including orphan aria2c processes with no job record. Never prints secrets.",
+              {}, [], ["ps"]),
         _tool("version", "Version, Python, and whether aria2c, yt-dlp, and ffmpeg are on PATH.", {}, [], ["version"]),
         _tool("schema", "Machine-readable result shapes and exit codes.", {}, [], ["schema"]),
     ]
@@ -1152,7 +2752,9 @@ def schema_document():
         "results": {
             "add": "One positional source: a job object. --file or several sources: an array. A rejected source is {ok:false, source, error, hint?} and the process exits 1. A saved job that could not start because aria2c or yt-dlp is missing has ok false and the process exits 5.",
             "list": "Array of jobs. [] when empty.",
-            "status": "One id: a job object. Several ids: an array. --wait is one id and adds timed_out.",
+            "ps": "Array of running downloads, including orphan aria2c. Fields: id, name, kind, pid, aria2c_pid, percent, done, total, speed, seeds, connections, eta, run_state, state, uptime, orphan, dir. Secrets are never included. [] when none are running.",
+            "status": "No ids: same as ps. One id: a job object. Several ids: an array. --wait is one id and adds timed_out.",
+            "selftest": "{ok, errors}. Dry-run checks for BT defaults, no BT proxy, tracker filtering, and redact.",
             "pause": "One id: a job object. Several ids, or all: an array.",
             "resume": "Same shape as pause. Selectors other than a bare all print text unless --json, which is an array.",
             "remove": "Same shape as resume. Downloaded files are not deleted.",
@@ -1189,12 +2791,35 @@ def schema_document():
         },
     }
 
+
+def print_help_docs():
+    """Point humans at the README. Never dump cookie or proxy secrets."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    candidates = [
+        os.path.join(here, "README.md"),
+        os.path.join(BASE, "README.md"),
+        os.path.join(os.path.expanduser("~"), ".local/share/aria-dl/README.md"),
+    ]
+    found = next((p for p in candidates if os.path.isfile(p)), None)
+    print("aria-dl %s" % VERSION)
+    print("完整使用说明（中文）：")
+    if found:
+        print("  %s" % found)
+    else:
+        print("  README.md（与源码放在一起；安装后通常在 ~/.local/share/aria-dl/README.md）")
+    print("在线文档：")
+    print("  https://github.com/DamoMind/aria-dl")
+    print("命令一览：")
+    print("  aria-dl --help")
+    print("正在运行的任务：")
+    print("  aria-dl ps")
+
 def version_info():
     return {
         "name": "aria-dl",
         "version": VERSION,
         "python": "%d.%d.%d" % sys.version_info[:3],
-        "dependencies": {"aria2c": tool_ok("aria2c"), "yt-dlp": tool_ok("yt-dlp"), "ffmpeg": tool_ok("ffmpeg")},
+        "dependencies": {"aria2c": tool_ok("aria2c"), "yt-dlp": tool_ok("yt-dlp"), "ffmpeg": tool_ok("ffmpeg"), "gallery-dl": tool_ok("gallery-dl"), "rqbit": tool_ok("rqbit")},
     }
 
 def main(argv=None):
@@ -1361,6 +2986,100 @@ def present_add(views, errors, from_batch):
                 print(v["hint"], file=sys.stderr)
     if errors: sys.exit(EXIT_FAIL)
     if any(v.get("last_error") == "dependency_missing" for v in views): sys.exit(EXIT_DEPENDENCY)
+
+def dispatch_sub(o):
+    cmd = o.sub_cmd
+    if cmd == "add":
+        rec, action = sub_add(o.url, name=o.name, when=o.when)
+        rec = dict(rec)
+        rec["action"] = action
+        rec["ok"] = True
+        if OUT_JSON: emit(rec)
+        else: print("%s  %s  %s  %s" % (rec["id"], action, rec.get("site"), rec.get("url")))
+    elif cmd == "list":
+        items = load_subs()
+        if OUT_JSON: emit(items)
+        elif not items: print("no subscriptions")
+        else:
+            for it in items:
+                print("%s  %s  when:%s  %s  %s" % (it.get("id"), it.get("site"), it.get("when"), it.get("name"), it.get("url")))
+    elif cmd == "rm":
+        removed = sub_rm(o.id)
+        if not removed:
+            fail(EXIT_NOT_FOUND, "not_found", "no subscription matching %s" % o.id)
+        if OUT_JSON: emit(removed if len(removed) > 1 else removed[0])
+        else:
+            for it in removed:
+                print("removed %s  %s" % (it.get("id"), it.get("url")))
+    elif cmd == "fetch":
+        rows = sub_fetch(dry_run=bool(getattr(o, "dry_run", False)))
+        if OUT_JSON: emit(rows)
+        else:
+            if not rows:
+                print("no subscriptions")
+                return
+            for rec in rows:
+                new = rec.get("new") or []
+                err = rec.get("error")
+                print("%s  new:%d%s  %s" % (rec.get("id"), len(new), ("  error:"+err) if err else "", rec.get("url")))
+                for it in new:
+                    print("  %s  %s" % (it.get("id"), it.get("title")))
+    elif cmd == "install-agent":
+        info = sub_install_agent(hour=getattr(o, "hour", None))
+        if OUT_JSON: emit(info)
+        else:
+            print("%s  %s  %s" % ("ok" if info.get("ok") else "failed", info.get("plist"), info.get("message")))
+            print("existing agents left untouched: %s" % ", ".join(info.get("untouched") or []))
+
+def dispatch_rules(o):
+    cmd = o.rules_cmd
+    data = load_rules()
+    if cmd == "get":
+        if o.site:
+            site = normalize_cookie_site(o.site) or o.site
+            rec = {"site": site, "rules": data.get(site) or {}}
+            if OUT_JSON: emit(rec)
+            else:
+                print(site + ": " + (json.dumps(rec["rules"], ensure_ascii=False) if rec["rules"] else "(none)"))
+        else:
+            if OUT_JSON: emit(data)
+            elif not data: print("no rules")
+            else:
+                for k, v in sorted(data.items()):
+                    print("%s  %s" % (k, json.dumps(v, ensure_ascii=False)))
+    elif cmd == "set":
+        if o.key not in RULE_KEYS:
+            fail(EXIT_USAGE, "usage", "unknown rule key %s (use %s)" % (o.key, ", ".join(RULE_KEYS)))
+        site = normalize_cookie_site(o.site) or o.site
+        try:
+            val = coerce_rule_value(o.key, o.value)
+        except ValueError as e:
+            fail(EXIT_USAGE, "usage", str(e))
+        bucket = dict(data.get(site) or {})
+        bucket[o.key] = val
+        data[site] = bucket
+        save_rules(data)
+        rec = {"ok": True, "site": site, "key": o.key, "value": val}
+        if OUT_JSON: emit(rec)
+        else: print("%s  %s=%s" % (site, o.key, val))
+    elif cmd == "unset":
+        site = normalize_cookie_site(o.site) or o.site
+        if site not in data:
+            fail(EXIT_NOT_FOUND, "not_found", "no rules for %s" % site)
+        if o.key:
+            if o.key in data[site]:
+                data[site].pop(o.key)
+                if not data[site]:
+                    data.pop(site)
+                save_rules(data)
+            else:
+                fail(EXIT_NOT_FOUND, "not_found", "no key %s for %s" % (o.key, site))
+        else:
+            data.pop(site, None)
+            save_rules(data)
+        if OUT_JSON: emit({"ok": True, "site": site, "key": o.key})
+        else: print("unset %s %s" % (site, o.key or "(all)"))
+
 def dispatch(o):
     if o.cmd == "add":
         sources, from_batch = collect_sources(o)
@@ -1388,8 +3107,20 @@ def dispatch(o):
             views.append(v)
         present_add(views, errors, from_batch)
     elif o.cmd == "list": out([view(j) for j in all_jobs()], OUT_JSON)
+    elif o.cmd == "ps":
+        cmd_ps(OUT_JSON)
+    elif o.cmd == "selftest":
+        errs = selftest()
+        if OUT_JSON:
+            emit({"ok": not errs, "errors": errs})
+        elif errs:
+            print("selftest failed:")
+            for e in errs: print(" -", e)
+        else:
+            print("selftest ok")
+        if errs: sys.exit(EXIT_FAIL)
     elif o.cmd == "status":
-        if (o.wait or o.timeout is not None) and len(o.ids) != 1:
+        if (o.wait or o.timeout is not None) and len(getattr(o, "ids", []) or []) != 1:
             fail(EXIT_USAGE, "usage", "--wait takes exactly one job id")
         if o.timeout is not None and o.timeout < 0:
             fail(EXIT_USAGE, "usage", "--timeout must be >= 0")
@@ -1398,8 +3129,11 @@ def dispatch(o):
             v = wait_for(j["id"], o.timeout)
             out(v, OUT_JSON, hints=True)
             sys.exit(exit_for_job(v))
-        views = [view(find(i)) for i in o.ids]
-        out(views if len(views) > 1 else views[0], OUT_JSON, hints=True)
+        if not getattr(o, "ids", None):
+            cmd_ps(OUT_JSON)
+        else:
+            views = [view(find(i)) for i in o.ids]
+            out(views if len(views) > 1 else views[0], OUT_JSON, hints=True)
     elif o.cmd == "pause":
         targets = [j for j in all_jobs() if j["state"] in ("running", "queued", "waiting", "retrying")] if o.ids == ["all"] else [find(i) for i in o.ids]
         for j in targets:
@@ -1450,14 +3184,34 @@ def dispatch(o):
         else:
             for line in lines: print(line)
     elif o.cmd == "cookies":
-        if o.cookies_cmd == "status":
-            info = cookies_status()
+        if o.cookies_cmd == "import":
+            try:
+                info = cookies_import(o.file, getattr(o, "site", None))
+            except ValueError as e:
+                fail(EXIT_FAIL, "import", redact(str(e)))
+            if OUT_JSON:
+                emit(info)
+            else:
+                print("imported %s cookies for site %s (%s)" % (info["cookie_count"], info["site"], info["path"]))
+        elif o.cookies_cmd == "status":
+            info = cookies_status_all()
             if OUT_JSON: emit(info)
-            else: print_cookies_status(info)
+            else:
+                print_cookies_status(info)
+                for s in info.get("sites") or []:
+                    print("%s  count:%s  login:%s  mode:%s  %s" % (
+                        s.get("site"), s.get("cookie_count"), "yes" if s.get("login") else "no",
+                        s.get("mode"), s.get("path")))
         else:
             emit_refresh(perform_refresh(o.browser or default_cookie_browser()), OUT_JSON)
+    elif o.cmd == "sub":
+        dispatch_sub(o)
+    elif o.cmd == "rules":
+        dispatch_rules(o)
     elif o.cmd == "config":
         config_cli(o)
+    elif o.cmd == "help":
+        print_help_docs()
     elif o.cmd == "version":
         info = version_info()
         if OUT_JSON: emit(info)

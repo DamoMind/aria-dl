@@ -39,6 +39,14 @@ class AriaDlAgentTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+
+    def script_version(self):
+        with open(SCRIPT, encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VERSION = "):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+        self.fail("VERSION not found in aria-dl")
+
     def run_cli(self, args, *, env=None, input=None, timeout=10):
         child = os.environ.copy()
         for key in ("ARIA_DL_JSON", "ARIA_DL_YES", "ARIA_DL_YOUTUBE_PROXY", "ARIA_DL_PROXY",
@@ -161,7 +169,8 @@ class AriaDlAgentTests(unittest.TestCase):
         self.assertEqual(yes.returncode, 0)
         nonint = self.run_cli(["-y", "version"])
         self.assertEqual(nonint.returncode, 0)
-        self.assertIn("aria-dl 0.5.0", nonint.stdout)
+        self.assertTrue(nonint.stdout.startswith("aria-dl "))
+        self.assertIn(self.script_version(), nonint.stdout.splitlines()[0])
 
     def test_idempotent_add(self):
         url = "https://example.com/once.zip"
@@ -440,8 +449,8 @@ class AriaDlAgentTests(unittest.TestCase):
         proc = self.run_cli(["version", "--json"])
         body = self.parse(proc)
         self.assertEqual(body["name"], "aria-dl")
-        self.assertEqual(body["version"], "0.5.0")
-        self.assertEqual(set(body["dependencies"]), {"aria2c", "yt-dlp", "ffmpeg"})
+        self.assertEqual(body["version"], self.script_version())
+        self.assertEqual(set(body["dependencies"]), {"aria2c", "yt-dlp", "ffmpeg", "gallery-dl", "rqbit"})
 
     def test_mcp_roundtrip(self):
         env = os.environ.copy()

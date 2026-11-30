@@ -30,6 +30,9 @@ chmod 700 "$DATA_DIR/cookies"
 
 install -m 755 "$SCRIPT_DIR/aria-dl" "$BIN_DIR/aria-dl"
 cp "$SCRIPT_DIR/README.md" "$DATA_DIR/README.md"
+if [ -f "$SCRIPT_DIR/CHANGELOG.md" ]; then
+  cp "$SCRIPT_DIR/CHANGELOG.md" "$DATA_DIR/CHANGELOG.md"
+fi
 
 if [ -w /usr/local/bin ]; then
   ln -sf "$BIN_DIR/aria-dl" /usr/local/bin/aria-dl
@@ -40,8 +43,10 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     command -v aria2c >/dev/null 2>&1 || brew install aria2
     command -v yt-dlp >/dev/null 2>&1 || brew install yt-dlp
     command -v ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+    command -v gallery-dl >/dev/null 2>&1 || brew install gallery-dl
+    command -v rqbit >/dev/null 2>&1 || brew install rqbit
   else
-    echo "Note: install aria2, yt-dlp, and ffmpeg if not already on PATH."
+    echo "Note: install aria2, yt-dlp, ffmpeg, and optionally gallery-dl and rqbit if not already on PATH."
   fi
 
   mkdir -p "${HOME}/Library/LaunchAgents"
@@ -76,6 +81,8 @@ PLIST_EOF
   launchctl bootout "gui/${UID_NUM}" "$PLIST" >/dev/null 2>&1 || true
   launchctl bootstrap "gui/${UID_NUM}" "$PLIST"
   echo "Installed LaunchAgent: com.damomind.aria-dl (runs aria-dl tick every 60 seconds)"
+  echo "Note: this installer does not install or modify com.damomind.aria-dl-sub."
+  echo "      Run 'aria-dl sub install-agent' if you want the 03:00 subscription fetch."
 fi
 
 echo "Installed aria-dl to ${BIN_DIR}/aria-dl"

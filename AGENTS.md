@@ -1,23 +1,26 @@
 # aria-dl for agents
 
-Single-file download queue for torrents, magnets, HTTP(S), and video (yt-dlp). Same binary humans use. Parse **stdout only**. Progress and errors are on stderr.
+Single-file download queue for torrents, magnets, HTTP(S), HLS/DASH, video (yt-dlp), and Instagram/X/Pinterest galleries (gallery-dl). Same binary humans use. Parse **stdout only**. Progress and errors are on stderr.
+
+Human-facing usage (Chinese) is in [README.md](README.md). `aria-dl help` prints where that file lives. `aria-dl --help` is the command list.
 
 ```bash
 aria-dl add 'https://example.com/file.zip' --json --non-interactive
 aria-dl status JOBID --wait --timeout 600 --json
+aria-dl ps --json
 aria-dl tools --json
 aria-dl schema
 ```
 
-`ARIA_DL_JSON=1` is the same as `--json`. `--yes` and `--non-interactive` are accepted. The CLI never prompts; a non-TTY stdin does not prompt either. macOS Keychain or TCC dialogs are the operating system. Import cookies once with `aria-dl cookies refresh` in a terminal.
+`ARIA_DL_JSON=1` is the same as `--json`. `--yes` and `--non-interactive` are accepted. The CLI never prompts; a non-TTY stdin does not prompt either. macOS Keychain or TCC dialogs are the operating system. Import cookies with `aria-dl cookies import FILE --site SITE`, or run `aria-dl cookies refresh` in a terminal for YouTube.
 
 ## JSON
 
 One pretty-printed JSON value per command (indent 1). Not JSON Lines. `json.loads` the whole stdout. jq is optional.
 
-`list` is always an array (`[]` when empty). One id from `status`, `add`, `pause`, `resume`, or `remove` is an object. Several ids, `--file`, or several sources are an array.
+`list` is always an array (`[]` when empty). One id from `status`, `add`, `pause`, `resume`, or `remove` is an object. Several ids, `--file`, or several sources are an array. `ps` (and `status` with no ids) is always an array of running or retrying downloads, including orphan aria2c processes.
 
-A job object always has: `id`, `url`, `source`, `kind`, `state`, `progress`, `bytes`, `output_paths`, `dir`, `last_error`, `hint`. `progress` repeats the legacy top-level `percent`, `done`, `total`, `speed`, `eta`, `connections`, and `seeds`. Ignore unknown keys.
+A job object always has: `id`, `url`, `source`, `kind`, `state`, `progress`, `bytes`, `output_paths`, `dir`, `last_error`, `hint`. `progress` repeats the legacy top-level `percent`, `done`, `total`, `speed`, `eta`, `connections`, and `seeds`. `ps` rows may also include `engine`, `retry_count`, `next_retry_at`, `run_state`, and `orphan`. Ignore unknown keys. Secrets (`rpc_secret`, cookie values, proxy userinfo) are never present.
 
 `add` also sets `existed`, `action` (`created`, `requeued`, `exists`), and `ok`. The id is `sha1(source)[:8]`. Adding the same URL again returns that id. A running or complete job is left as it is (`action` `exists`). Any other existing job is queued again (`requeued`).
 
@@ -34,7 +37,7 @@ A job object always has: `id`, `url`, `source`, `kind`, `state`, `progress`, `by
 | 2 | Usage error (bad flags, missing args, unknown config key). |
 | 3 | No unique job for that id. |
 | 4 | `--wait` ended with `last_error` `youtube_bot_check` or `network`. |
-| 5 | `aria2c` or `yt-dlp` is missing. The job is kept. Install the tool and `resume` the id. |
+| 5 | A required tool (`aria2c`, `yt-dlp`, `gallery-dl`, `rqbit`, …) is missing. The job is kept. Install the tool and `resume` the id. |
 | 6 | `--wait` timed out. The job is still in progress. |
 | 130 | Interrupted. |
 
@@ -47,7 +50,7 @@ aria-dl status "$id" --wait --timeout 600 --json
 
 `--timeout 0` checks once. Omit `--timeout` to wait until a terminal state. Retries and the night window are not terminal; pass a timeout so you do not block overnight.
 
-On code 4 with `youtube_bot_check`, tell the user to run `aria-dl cookies refresh` in a terminal, or set `youtube_proxy`. Do not invent cookies.
+On code 4 with `youtube_bot_check`, tell the user to run `aria-dl cookies refresh` or `cookies import` in a terminal, or set `youtube_proxy`. Do not invent cookies.
 
 ## Tools
 
@@ -59,20 +62,27 @@ On code 4 with `youtube_bot_check`, tell the user to run `aria-dl cookies refres
 python3 examples/mcp_server.py
 ```
 
+## Routing and engines
+
+- `magnet:` / `.torrent` → aria2c, with a per-job DHT file and a short tracker list. If metadata does not arrive within `bt_metadata_timeout` seconds (default 600), the same job is retried with `rqbit` in the same `dir`. BitTorrent never uses a proxy.
+- Instagram, X/Twitter, Pinterest → `gallery-dl` unless `--media` forces yt-dlp.
+- YouTube, Bilibili, and other video hosts → yt-dlp.
+- URLs whose path ends in `.m3u8` or `.mpd` → yt-dlp/ffmpeg (`kind` `hls`). `--referer` and repeated `--header` are stored on the job.
+
 ## Safety
 
-- Cookie values are never printed. `cookies status` reports counts and whether a login cookie exists.
+- Cookie values are never printed. `cookies status` reports counts and whether a login cookie exists. Imported files are mode `0600`.
 - Proxy output is `host:port` only. Usernames and passwords stay in the mode `0600` config file and are not echoed.
-- The proxy is an argument to yt-dlp only. It does not change `HTTP_PROXY`, `HTTPS_PROXY`, or the system proxy. If that port is closed, the attempt goes direct.
+- Only YouTube media jobs may use `127.0.0.1:2081`. The proxy is an argument to yt-dlp only. It does not change `HTTP_PROXY`, `HTTPS_PROXY`, or the system proxy. BitTorrent, rqbit, gallery-dl, and non-YouTube HLS never get that hop. If the port is closed, the attempt goes direct.
 - URL userinfo is stripped in JSON. Query strings are kept, so do not put tokens in the URL.
 - `remove` deletes the job record only. Files in `dir` stay.
 - Download only URLs the user asked for.
-- `ARIA_DL_HOME` isolates state. The default is `~/.local/share/aria-dl`. Leave the LaunchAgent on `aria-dl tick` without `ARIA_DL_JSON`.
+- `ARIA_DL_HOME` isolates state. The default is `~/.local/share/aria-dl`. Leave the LaunchAgent on `aria-dl tick` without `ARIA_DL_JSON`. The optional nightly subscription agent is `com.damomind.aria-dl-sub` (`aria-dl sub fetch` at 03:00) and must not replace `com.damomind.aria-dl`.
 
 ## State
 
 `queued`, `running`, `waiting` (night window), `retrying`, `paused`, `complete`, `failed`.
 
-Concurrency defaults: 2 media jobs, 3 aria2c jobs (`ARIA_DL_MAX_MEDIA`, `ARIA_DL_MAX_ARIA`).
+Concurrency defaults: 2 media jobs (yt-dlp, gallery-dl, HLS), 3 aria2c/rqbit jobs (`ARIA_DL_MAX_MEDIA`, `ARIA_DL_MAX_ARIA`).
 
-Tests: `python3 tests/test_agent_cli.py`
+Tests: `python3 tests/test_agent_cli.py` and `aria-dl selftest`.

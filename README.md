@@ -1,272 +1,238 @@
 # aria-dl
 
-A download queue for people and for AI agents.
+给人用、也给 AI agent 用的单文件下载队列。当前版本 **0.7.0**。
 
-One single-file command runs torrents, magnet links, HTTP(S) files, and video or audio pages (YouTube and other sites through `yt-dlp`). In a terminal you get a one-line status. An agent gets one JSON document on stdout, documented exit codes, `status --wait`, and a function-calling schema (`aria-dl tools`). No extra Python packages.
+支持 BT / 磁力链接（aria2c，metadata 久无进展时自动改用 rqbit）、HTTP(S) 直链、HLS/DASH（`.m3u8` / `.mpd`）、视频站点（yt-dlp），以及 Instagram / X / Pinterest 图集（gallery-dl）。终端里是一行状态；加 `--json` 则 stdout 只有一份 JSON。完整命令见 `aria-dl --help`，文档位置见 `aria-dl help`。
 
-Supports **`.torrent` files, magnet links, HTTP(S)/FTP URLs, and video sites** (YouTube, Bilibili, X/Twitter, Vimeo, Niconico, TikTok, Instagram, SoundCloud, and others), with batch input, a concurrency queue, automatic resume, retries, and optional **night-only + Wi-Fi-only** scheduling.
+源码：[https://github.com/DamoMind/aria-dl](https://github.com/DamoMind/aria-dl)（MIT）
 
-## Features
+给 agent 的 JSON / 退出码说明见 [AGENTS.md](AGENTS.md)。`aria-dl schema`、`aria-dl tools` 是机器可读的权威接口。
 
-- **Unified interface**: one command for torrents, magnets, direct URLs (`aria2c`), and video/audio pages (`yt-dlp`).
-- **Batch & queue**: pass multiple sources on the command line, load from a file (`-f urls.txt`), or pipe via stdin (`pbpaste | aria-dl add`). Runs up to 2 media jobs + 3 aria2 jobs concurrently by default and auto-starts the next queued job immediately when a slot frees.
-- **Night + Wi-Fi scheduling (`--when night`)**: downloads only between `22:00–08:00` local time when the default network route is Wi-Fi, automatically pausing outside that window and resuming later.
-- **Resumable & non-destructive**: passes `--continue` to both `aria2c` and `yt-dlp`; `aria-dl remove` deletes only the job record, never downloaded files.
-- **Automatic retries**: `yt-dlp` retries transient network errors in-process. If a download process still fails, the job waits out a backoff (2m, 5m, 15m, 30m, 60m) and tries again, up to `--retries` (default 5), then stops.
-- **Agent-friendly**: `--json` or `ARIA_DL_JSON=1` prints one stable JSON value on stdout (job id, url, kind, state, progress, bytes, paths, last error, hint). Logs stay on stderr. `aria-dl tools` prints a function-calling schema. `status ID --wait` blocks until the job finishes.
-- **Single-file stdlib Python 3**: no pip dependencies required. jq is optional and is not used to produce JSON.
+## 安装与依赖
 
-## Use with AI agents
+系统需求：Python 3（只用标准库，不必 pip 装包）。
 
-Humans and agents use the same `aria-dl` binary and the same LaunchAgent install. Pass `--json` (or export `ARIA_DL_JSON=1`) on every call you intend to parse. `--yes` / `--non-interactive` are accepted; the CLI does not prompt, and a non-TTY stdin does not prompt either.
+| 工具 | 用途 | 许可证（供参考） | 安装 |
+| --- | --- | --- | --- |
+| aria2c | BT / 磁力 / HTTP(S) | GPL-2.0-or-later | `brew install aria2` |
+| yt-dlp | YouTube、Bilibili 等视频；HLS/DASH | Unlicense | `brew install yt-dlp` |
+| ffmpeg | 音视频封装、HLS 合并 | LGPL/GPL | `brew install ffmpeg` |
+| gallery-dl | Instagram / X / Pinterest 图集 | GPL-2.0-only | `brew install gallery-dl` |
+| rqbit | aria2 久无 metadata 时的 BT 后备 | Apache-2.0 | `brew install rqbit` |
 
-```bash
-aria-dl add 'https://example.com/file.zip' --json --non-interactive
-aria-dl status JOBID --wait --timeout 600 --json
-aria-dl list --json
-aria-dl config get youtube_proxy --json
-aria-dl cookies status --json
-aria-dl version --json
-aria-dl tools --json    # paste into a tool registry
-aria-dl schema          # result shapes and exit codes
-```
-
-`list` is always a JSON array. One id is a JSON object; several ids, `--file`, or several sources are an array. Parse the whole stdout with a JSON parser. Output is pretty-printed, not JSON Lines. Progress during `--wait` is on stderr.
-
-A job object includes `id`, `url`, `source`, `kind`, `state`, `progress`, `bytes`, `output_paths`, `dir`, `last_error`, and `hint`. `add` also reports `existed` and `action` (`created`, `requeued`, or `exists`). The same URL is the same id (`sha1` prefix); adding it again does not create a second job. A running or complete job is left unchanged.
-
-`status ID` without `--wait` exits 0 when the id exists, including when that job has failed. Use `--wait` when the exit code should be the download result. `--timeout 0` checks once. Omit `--timeout` to wait until complete, failed, or removed. Retries and the night window are not terminal, so pass a timeout.
-
-| Exit | Meaning |
-| --- | --- |
-| 0 | Success. A plain `status` of an existing id is success even if the job failed. |
-| 1 | A source was rejected, a batch was partial, or `--wait` ended failed. |
-| 2 | Usage error. |
-| 3 | No unique job for that id. |
-| 4 | `--wait` ended with a YouTube bot-check or a network error. |
-| 5 | `aria2c` or `yt-dlp` is missing. The job is kept; install the tool and `resume` the id. |
-| 6 | `--wait` timed out. The job is still in progress. |
-| 130 | Interrupted. |
-
-On exit 4 with `last_error` `youtube_bot_check`, ask the user to run `aria-dl cookies refresh` in a terminal, or set a yt-dlp proxy. Do not invent cookie values.
-
-Register the CLI as tools with the JSON from `aria-dl tools`. Copy `name`, `description`, and `parameters` for OpenAI-style function calling. `input_schema` is the same object for Anthropic. A short `status` tool looks like:
-
-```json
-{
-  "name": "status",
-  "description": "Show jobs. Add wait to block until complete or failed and use the process exit code.",
-  "parameters": {
-    "type": "object",
-    "additionalProperties": false,
-    "required": ["ids"],
-    "properties": {
-      "ids": {"type": "array", "items": {"type": "string"}},
-      "wait": {"type": "boolean"},
-      "timeout": {"type": "number", "minimum": 0}
-    }
-  }
-}
-```
-
-`examples/mcp_server.py` is an optional stdlib MCP stdio server (`python3 examples/mcp_server.py`). `install.sh` does not install it. `AGENTS.md` is the short reference to give an agent.
-
-Example instruction to an agent:
-
-```text
-Drive aria-dl with --json and --non-interactive. Parse stdout only.
-Add the URL the user named, then `aria-dl status ID --wait --timeout 600 --json`.
-Exit 0 means the file is complete. Exit 4 means a YouTube bot-check or a network error:
-tell the user to run `aria-dl cookies refresh` in a terminal, or to set youtube_proxy.
-Exit 5 means aria2c or yt-dlp is not installed. Exit 6 means the wait timed out; report the state.
-Never print or invent cookies. Proxy fields are host:port only.
-```
-
-Safety:
-
-- JSON never includes cookie values or proxy usernames and passwords. Proxy fields are `host:port`.
-- The proxy is passed only to `yt-dlp`. It does not set `HTTP_PROXY`, `HTTPS_PROXY`, or the system proxy. If that port is closed, the attempt goes direct and the log says `proxy unreachable, falling back to direct`.
-- URL userinfo is removed in JSON. Query strings are kept, so do not put tokens in the URL you add.
-- The cookie file stays mode `0600` and is not printed. `cookies status` reports age, count, and whether a login cookie is present.
-- `remove` deletes the job record only. Files already on disk stay.
-- `ARIA_DL_HOME` points at an isolated queue. The default remains `~/.local/share/aria-dl`. Leave `ARIA_DL_JSON` unset in the LaunchAgent; `tick` is silent either way.
-
-## Requirements
-
-- Python 3.8+
-- `aria2c` (for HTTP/FTP/BitTorrent)
-- `yt-dlp` and `ffmpeg` (for video sites)
-
-On macOS with Homebrew:
-
-```bash
-brew install aria2 yt-dlp ffmpeg
-```
-
-## Install
+macOS 一键安装（会装二进制、拷贝本 README，并注册每 60 秒跑一次的 `com.damomind.aria-dl` 调度；**不会**改已有的订阅用 LaunchAgent）：
 
 ```bash
 git clone https://github.com/DamoMind/aria-dl.git
 cd aria-dl
 ./install.sh
+# 可选：只给 YouTube 走本地代理（不改系统代理）
+./install.sh --youtube-proxy http://127.0.0.1:2081
 ```
 
-`install.sh` installs `aria-dl` to `~/.local/bin/aria-dl` (symlinking to `/usr/local/bin/aria-dl` if writable) and, on macOS, registers a LaunchAgent (`com.damomind.aria-dl`) that runs `aria-dl tick` every 60 seconds as a safety net for night windows, retries, and reboots. A pending retry also schedules one delayed `tick` at its backoff deadline, so a short wait is not pushed out to the next periodic run. On macOS, `./install.sh --cookies` also runs `aria-dl cookies refresh` in the foreground at the end. `./install.sh --youtube-proxy http://127.0.0.1:2081` stores that URL for aria-dl's own YouTube downloads and does not change the system proxy.
-
-## Usage
-
-### Single download
+二进制默认在 `~/.local/bin/aria-dl`，任务数据在 `~/.local/share/aria-dl/`。安装后再执行一次自检：
 
 ```bash
-aria-dl add ~/Downloads/example.torrent               # Start immediately
-aria-dl add 'magnet:?xt=urn:btih:...'                 # Magnet link (quote it)
-aria-dl add https://example.com/archive.zip           # Direct URL (8 connections)
-aria-dl add https://www.youtube.com/watch?v=...       # Video via yt-dlp (default <=1080p, mp4)
-aria-dl add <video-url> --audio                       # Audio only (m4a)
-aria-dl add <video-url> --max-height 720              # Cap resolution
-aria-dl add <other-video-site-url> --media            # Force yt-dlp
-aria-dl add <source> --when night                     # 22:00-08:00 & Wi-Fi only
-aria-dl add <source> --retries 5                      # cross-process retries (default); 0 disables
-aria-dl add <video-url> --cookies-from-browser chrome # browser cookies for yt-dlp
-aria-dl add <source> --dir ~/Videos --limit 2M --name "My Job"
+aria-dl version
+aria-dl selftest
 ```
 
-### Batch download (multiple tasks)
+## 常用命令
 
 ```bash
-# Multiple positional arguments (can mix URLs, videos, magnets, .torrent files)
-aria-dl add URL1 URL2 ~/a.torrent 'magnet:?xt=...'
+# 添加任务（同一 URL 是同一个任务 id，不会重复建）
+aria-dl add 'magnet:?xt=urn:btih:...' --dir ~/Downloads
+aria-dl add 'https://example.com/file.zip'
+aria-dl add 'https://www.youtube.com/watch?v=XXXXXXXXXXX'
+aria-dl add -f urls.txt --when night
 
-# From a text file (one source per line; blank lines and # comments are ignored)
-aria-dl add -f urls.txt --when night --dir ~/Downloads/batch
+# 查看正在运行的任务（含 job 列表里没有的孤儿 aria2c；也会列出等待重试的任务）
+aria-dl ps
+aria-dl ps --json
+aria-dl status            # 不带 ID 时与 ps 相同
+aria-dl status <ID>
+aria-dl list
 
-# From stdin / macOS clipboard
-pbpaste | aria-dl add --audio
+# 暂停 / 继续 / 删除记录（只删任务记录，不删已下载文件）
+aria-dl pause <ID>
+aria-dl resume <ID>
+aria-dl resume failed
+aria-dl resume paused
+aria-dl remove <ID>
+aria-dl remove failed
+aria-dl remove complete
+
+# 日志（会脱敏，不会打印 cookie 或代理密码）
+aria-dl log <ID> -n 40
 ```
 
-### Inspect and manage jobs
+## 图站：gallery-dl 路由
+
+Instagram、X（twitter.com / x.com）、Pinterest 默认走 **gallery-dl**。YouTube 等视频站点仍走 **yt-dlp**。若某个 Instagram/X 链接其实是视频、想强制用 yt-dlp，加 `--media`。
 
 ```bash
-aria-dl list                       # List all jobs and progress
-aria-dl status <ID> [ID2 ...]      # Job details (ID prefix matching supported)
-aria-dl status <ID> --wait --timeout 600   # Block until complete or failed
-aria-dl pause <ID> [ID2 ...]       # Pause one or more jobs, including retrying (or: aria-dl pause all)
-aria-dl resume <ID> [ID2 ...]      # Resume; failed/retrying jobs reset their retry counter
-aria-dl resume all                 # Re-queue paused, failed, waiting, and retrying
-aria-dl log <ID> -n 50             # Tail recent download log
-aria-dl remove <ID> [ID2 ...]      # Forget job records (keeps downloaded files)
+aria-dl add 'https://www.instagram.com/p/XXXX/'
+aria-dl add 'https://x.com/user/status/XXXX'
+aria-dl add 'https://www.pinterest.com/pin/XXXX/'
+aria-dl add --media 'https://www.instagram.com/reel/XXXX/'
 ```
 
-Append `--json` for machine-readable output (one job is an object; `list` and batch operations are an array). Field list, exit codes, and `--wait` are in [Use with AI agents](#use-with-ai-agents). `jq` can filter that JSON and is not required to produce it.
+这些站点常常需要登录 cookie，见下一节。没有 cookie 时，公开页也可能因站点接口变化而失败。
 
-## Bulk operations
+## Cookies（Netscape cookies.txt）
 
-A state name selects every job in that state. Mix selectors with IDs; each job is acted on once.
+`aria-dl cookies import` 把浏览器导出的 Netscape 格式 cookies 存到配置目录，权限 **0600**，再交给 yt-dlp / gallery-dl。内容**不会**打印到终端或日志。没有浏览器扩展。
 
 ```bash
-aria-dl resume failed              # Re-queue every failed and retrying job, reset retry counters, tick once
-aria-dl resume paused              # Re-queue every paused job
-aria-dl resume failed <ID>         # Selector plus an explicit job
-aria-dl remove failed              # Forget failed job records; downloaded files stay
-aria-dl remove complete            # Forget completed job records; downloaded files stay
-```
-
-`resume all` still re-queues paused, failed, waiting, and retrying jobs. Text mode prints one line such as `resumed 3 jobs (failed)`. `--json` returns an array of the affected jobs. If nothing matches, the command prints `no jobs matched` and exits 0.
-
-## Concurrency & Scheduling
-
-- Default concurrency limits: **2** `yt-dlp` jobs + **3** `aria2c` jobs. Override via environment variables:
-  - `ARIA_DL_MAX_MEDIA` (default `2`)
-  - `ARIA_DL_MAX_ARIA` (default `3`)
-- When a job finishes, its wrapper invokes `aria-dl tick` (serialized via `flock`) so the next queued job starts immediately without waiting for the periodic LaunchAgent tick.
-- Job states: `queued`, `running`, `waiting` (outside night/Wi-Fi window), `retrying` (backoff before the next attempt), `paused`, `complete`, `failed`.
-
-## Automatic retries
-
-Transient failures are retried at two levels:
-
-- **Inside `yt-dlp`**: media downloads are started with `--retries 5 --fragment-retries 5 --retry-sleep exp=1:30`, so short network glitches are retried before the process exits.
-- **Across processes**: if a job exits non-zero, `aria-dl` schedules another attempt instead of failing immediately. aria2c exit code `7` (paused or unfinished control file) stays `waiting` and does not consume a retry.
-
-`aria-dl add --retries N` sets the cross-process cap. The default is `5`, or the value of `ARIA_DL_MAX_RETRIES` when that environment variable is set. `--retries 0` disables automatic cross-process retries.
-
-Each failed attempt waits longer before the next one: **2 minutes, 5 minutes, 15 minutes, 30 minutes, then 60 minutes**. Further attempts stay at 60 minutes until the cap is reached. While it is waiting, the job state is `retrying`. `aria-dl tick` starts it once `next_retry_ts` has passed, and still honors `--when night` and the concurrency caps. One background sleeper runs `aria-dl tick` at that time (a later retry replaces it only when it would fire sooner), so a 2-minute backoff does not sit idle until the next LaunchAgent run. On macOS the LaunchAgent also runs `tick` every 60 seconds as a safety net.
-
-After `retry_count` reaches `max_retries`, the job becomes `failed` and is not retried on its own. Permanently broken URLs therefore stop. `aria-dl resume` on a `failed` or `retrying` job, including `resume failed` and `resume all`, sets `retry_count` back to `0`, clears the schedule, queues the job, and runs `tick` once. Adding that source again does the same for a `failed` or `retrying` job. `aria-dl pause` (including `pause all`) pauses `retrying` jobs and clears `next_retry_ts` / `next_retry_at` without resetting the counter.
-
-`list` and `status` include `retry_count`, `max_retries`, and `next_retry_at` in `--json`. The text view shows a waiting retry as `retry 1/5 @HH:MM`.
-
-## Browser cookies for video sites
-
-Media jobs can pass the browser's own cookies to `yt-dlp`:
-
-```bash
-aria-dl add <video-url> --cookies-from-browser chrome
-aria-dl add <video-url> --cookies-from-browser 'chrome:Profile 1'
-```
-
-The value is stored on the job. When the flag is omitted, `aria-dl` uses `ARIA_DL_COOKIES_FROM_BROWSER`, then the `cookies_from_browser` key in `~/.local/share/aria-dl/config.json` (a missing file changes nothing). If none of those is set and this Netscape file exists, it is used instead:
-
-```text
-~/.local/share/aria-dl/cookies/youtube.txt
-```
-
-Only one of `--cookies-from-browser` or `--cookies` is passed to `yt-dlp`. Cookie values are never printed or written into status. Status JSON may include the browser name in `cookies_from_browser`.
-
-On macOS, Safari needs Full Disk Access for the terminal. Chrome may prompt for Keychain access once.
-
-Keep the cookies directory mode `700` and never commit cookies to git. If a media download fails with YouTube's "Sign in to confirm you're not a bot" check, the job records `last_error` as `youtube_bot_check` and retries still run. `aria-dl status` suggests browser cookies and, when no proxy is configured, a local proxy.
-
-## YouTube cookies on macOS
-
-LaunchAgent and other background jobs cannot read Chrome, Brave, Edge, Firefox, Safari, or Vivaldi profile directories. macOS TCC returns "Operation not permitted", and yt-dlp then reports that it could not find the cookies database. Import the cookies once from a foreground Terminal, then let background downloads use the file.
-
-```bash
-aria-dl cookies refresh                 # auto: first logged-in browser
-aria-dl cookies refresh --browser chrome
-aria-dl cookies refresh --browser 'chrome:Profile 1'
+aria-dl cookies import ~/Downloads/cookies.txt --site instagram
+aria-dl cookies import ~/Downloads/cookies.txt --site x
+aria-dl cookies import ~/Downloads/cookies.txt --site pinterest
+aria-dl cookies import ~/Downloads/cookies.txt --site youtube
+aria-dl cookies import ~/Downloads/cookies.txt --site bilibili
 aria-dl cookies status
-./install.sh --cookies                  # macOS: same refresh at the end of install
 ```
 
-`auto` tries chrome, brave, edge, firefox, safari, then vivaldi, and keeps the first export that contains a logged-in YouTube session (`SAPISID`, `__Secure-3PSID`, or `LOGIN_INFO`). The default browser is `cookies_from_browser` from the environment or `config.json` when that is set, otherwise `auto`. Only `youtube.com` and `google.com` cookies are kept. The file is written atomically, mode `0600`, to `~/.local/share/aria-dl/cookies/youtube.txt`. If that path is a symlink, the bytes go to the symlink target. Cookie values are never printed.
-
-If macOS blocks the read, `cookies refresh` tells you to run it again from Terminal and allow the "access data from other apps" prompt, or to grant Terminal Full Disk Access. Chrome also asks for Keychain "Chrome Safe Storage"; click Always Allow.
-
-`cookies status` reports the file path, age, cookie count, whether a login cookie is present, and the earliest expiry. It does not print names' values.
-
-When a media job fails the YouTube bot check, aria-dl tries one silent `cookies refresh` at most once per hour before the normal retry (under launchd that refresh usually fails, which is expected). Cookie export itself stays direct. The retried download uses the proxy below when one is configured. If a job was started with `cookies_from_browser` and yt-dlp fails because the cookies database is blocked while that browser profile directory exists, the same attempt falls back to the cookies file instead of counting as a failure. If no proxy is configured, `status` also suggests a local proxy.
-
-## Download proxy
-
-The proxy is an argument on the yt-dlp process aria-dl starts. It is not written into `HTTP_PROXY`, `HTTPS_PROXY`, or the macOS system proxy, so other apps stay direct.
+`--site` 可省略：若文件里的域名只能对应一个站点，会自动识别；多个站点时必须指定。也可继续用原来的浏览器导入（主要面向 YouTube）：
 
 ```bash
-aria-dl config set youtube_proxy http://127.0.0.1:2081   # YouTube media jobs only
-aria-dl config set proxy http://127.0.0.1:2081           # every media job
-aria-dl config get youtube_proxy
-aria-dl config unset youtube_proxy
-aria-dl add <video-url> --proxy http://127.0.0.1:2081    # this job only
-aria-dl add <video-url> --no-proxy                       # this job goes direct
+aria-dl cookies refresh                  # 在「终端」里跑一次，方便后台任务使用
+aria-dl cookies refresh --browser chrome
 ```
 
-`ARIA_DL_YOUTUBE_PROXY` and `ARIA_DL_PROXY` override the config file. A job flag overrides both. An empty value or `none` disables the proxy. Nothing is proxied until one of these is set.
+`--cookies-from-browser`、环境变量 `ARIA_DL_COOKIES_FROM_BROWSER`、`config.json` 的 `cookies_from_browser` 仍然可用。不要和 cookies 文件同时传给 yt-dlp。
 
-Before each attempt, aria-dl opens a TCP connection to the proxy host and port (2 second limit). If that fails, the attempt goes direct and the job log records `proxy unreachable, falling back to direct`. The job is not failed only because the proxy is down. `list` and `status --json` show the proxy as `host:port` with any username or password removed.
+## HLS / DASH
 
-## Security & Privacy Notes
+链接路径以 `.m3u8` 或 `.mpd` 结尾时，走 yt-dlp（通常再交给 ffmpeg）。可附带 Referer 与自定义请求头：
 
-- All job metadata and logs stay locally under `~/.local/share/aria-dl/jobs/<ID>/`.
-- Avoid passing secrets or authenticated tokens directly in CLI arguments if other local users share the machine. JSON strips URL userinfo and shows a proxy as `host:port` only. Cookie values are never printed.
-- The download proxy is an argument on the yt-dlp process only. Other apps stay direct, and a closed proxy port falls back to a direct attempt.
-- BitTorrent jobs use `--seed-time=0` (stop seeding once complete) and fetch public trackers from `https://cf.trackerslist.com/best_aria2.txt`.
+```bash
+aria-dl add 'https://example.com/live/master.m3u8' \
+  --referer 'https://example.com/' \
+  --header 'Origin: https://example.com/'
+```
 
-## Tests
+`--header` 可重复。此路径不走 127.0.0.1:2081（该代理只给 YouTube）。
+
+## BT：每任务 DHT / tracker，以及 rqbit 后备
+
+每个磁力 / torrent 任务都会：
+
+- 在任务目录里使用自己的 `dht.dat` / `dht6.dat`（若已有一份填过节点的 `dht.dat`，会先复制过去作引导）
+- 加上公共 DHT 入口
+- 在启动时检查一份精简 tracker 列表，丢掉连不上的
+
+BT **绝不走代理**（包括 127.0.0.1:2081）。
+
+若 aria2 在可配置的时间内一直拿不到 metadata（默认 10 分钟），会自动改用 **rqbit** 在**同一下载目录**重试：
+
+```bash
+aria-dl config set bt_metadata_timeout 600    # 秒，默认 600
+aria-dl ps                                    # 后备引擎会显示 engine:rqbit
+```
+
+## 失败与停滞时的自动重试
+
+进程失败、或下载长时间没有进展，都会进入 `retrying`，退避为 2 分钟、5 分钟、15 分钟、30 分钟、60 分钟，并加抖动，最多 `--retries` 次（默认 5，环境变量 `ARIA_DL_MAX_RETRIES`，`0` 关闭）。`aria-dl ps` 会显示例如 `retry 2/5 @03:20`。
+
+停滞超时默认 20 分钟（仅对已经开始下数据、但速度与进度不再变化的任务；BT 还在等 metadata 时走上面的 rqbit 后备，而不是这条规则）：
+
+```bash
+aria-dl config set stall_timeout 1200         # 秒，默认 1200
+aria-dl add SOURCE --retries 5
+```
+
+## 频道订阅
+
+订阅 YouTube 或 Bilibili 频道 / 播放列表。用 download archive 避免重复添加。可安装每天 **03:00** 运行的 LaunchAgent `com.damomind.aria-dl-sub`（**不会**改已有的 `com.damomind.aria-dl` 或其他 LaunchAgent）：
+
+```bash
+aria-dl sub add 'https://www.youtube.com/@SomeChannel' --name '某个频道' --when now
+aria-dl sub add 'https://space.bilibili.com/XXXX' --when night
+aria-dl sub list
+aria-dl sub fetch --dry-run          # 只列出新内容，不排队下载
+aria-dl sub fetch                    # 把新内容加入队列
+aria-dl sub rm <id>
+aria-dl sub install-agent --hour 3   # 安装/更新 03:00 的定时任务
+```
+
+先 `--dry-run` 看一下再正式 fetch 更稳妥。
+
+## 按站点规则
+
+可按平台设置清晰度、仅音频、字幕、是否嵌入封面/元数据、输出目录（支持 `{site}` / `{platform}` 占位符）。添加任务时自动套用；命令行上的 `--dir` / `--audio` / `--max-height` 优先于规则。
+
+```bash
+aria-dl rules set youtube max_height 1080
+aria-dl rules set youtube subtitles 'zh-Hans,en'
+aria-dl rules set youtube embed_thumbnail true
+aria-dl rules set youtube embed_metadata true
+aria-dl rules set youtube dir '~/Downloads/{site}'
+aria-dl rules set instagram dir '~/Downloads/Instagram'
+aria-dl rules set default audio_format m4a
+aria-dl rules get
+aria-dl rules get youtube
+aria-dl rules unset youtube subtitles
+aria-dl rules unset instagram
+```
+
+可用键：`max_height`、`audio_only`、`audio_format`、`subtitles`、`embed_thumbnail`、`embed_metadata`、`dir`。
+
+## 配置与代理规则
+
+```bash
+aria-dl config get
+aria-dl config get youtube_proxy
+aria-dl config set youtube_proxy http://127.0.0.1:2081
+aria-dl config set bt_metadata_timeout 600
+aria-dl config set stall_timeout 1200
+aria-dl config unset proxy
+```
+
+代理规则（请当作硬约束）：
+
+- **只有 YouTube** 可以使用 `127.0.0.1:2081`（`youtube_proxy` 或作业级 `--proxy`）。
+- **不会**修改系统 HTTP/HTTPS/SOCKS 代理，也不会改 `HTTP_PROXY` / `HTTPS_PROXY`。
+- **BT / 磁力 / rqbit 绝不走代理。** gallery-dl 与非 YouTube 的 HLS 也不会走 2081。
+- 配置或 JSON 里的代理只显示 `host:port`，不会回显用户名和密码。
+- 若代理端口没开，该次尝试改走直连。
+
+其它常用项：`--when now|night`（`night` = 本地 22:00–08:00 且默认路由是 Wi-Fi）、`--dir`、`--limit`、`--name`、`--retries`、`--audio`、`--max-height`。
+
+并发默认：最多 2 个媒体任务（yt-dlp / gallery-dl / HLS）+ 3 个 aria2/rqbit 任务。可用 `ARIA_DL_MAX_MEDIA`、`ARIA_DL_MAX_ARIA` 调整。
+
+## 自检
+
+```bash
+aria-dl selftest
+```
+
+不发起真实下载。会检查 BT 默认参数、路由、代理隔离、cookie 导入权限与脱敏、规则与订阅的本地逻辑、进度解析等。
+
+## 已知未充分实测的部分
+
+以下在 0.7.0 开发时只做了自检或有限试跑，线上行为可能因站点而异：
+
+- 用 rqbit 对「一直拿不到 metadata 的真实磁链」做自动切换（开发时没有拿正在跑/已暂停的任务去试）。
+- Instagram / X 真实图集（通常需要 cookies）。
+- 无 cookies 时的公开 Pinterest 链接（试跑遇到 API 失败）。
+- Bilibili 订阅的在线拉取（YouTube 订阅 `--dry-run` 已试过）。
+- 真实任务卡住满 20 分钟后的自动重试。
+- 把站点规则套到一整个真实 YouTube 下载流程。
+
+## 安全与隐私
+
+- Cookie 值不会出现在 `ps` / `status` / `log` / `cookies status` / JSON 里。
+- 不要把令牌放进 URL 查询串（查询串会保留；URL 用户信息会被去掉）。
+- `remove` 只删除任务记录，不删除 `dir` 里的文件。
+- 配置文件权限为 0600。任务状态、日志、cookies、下载内容都不应提交进 git。
+
+## 测试
 
 ```bash
 python3 tests/test_agent_cli.py
+aria-dl selftest
 ```
 
-## License
+## 许可证
 
-MIT — see [LICENSE](LICENSE).
+MIT。见 [LICENSE](LICENSE)。外部工具各有自己的许可证，见上文依赖表。
