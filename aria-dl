@@ -14,6 +14,7 @@ Usage:
   aria-dl remove ID [ID ...] | failed | complete [--json]
   aria-dl log ID [-n N] [--json]
   aria-dl tick                                   (LaunchAgent safety net, on job exit, and at the next retry)
+  aria-dl net [--check] [--json]                 (network watch and auto-resume state)
   aria-dl cookies import FILE [--site SITE] [--json]
   aria-dl cookies refresh [--browser auto|chrome|brave|edge|firefox|safari|vivaldi[:PROFILE]] [--json]
   aria-dl cookies status [--json]
@@ -45,6 +46,12 @@ Retries      : yt-dlp is started with --retries 5 --fragment-retries 5 --retry-s
                --retries N times (default 5, env ARIA_DL_MAX_RETRIES, 0 disables) in state
                "retrying", with backoff 2m, 5m, 15m, 30m, then 60m plus jitter. One sleeper runs tick
                at the next retry time. resume of a failed or retrying job resets the counter.
+Auto-resume  : each tick (LaunchAgent every 60s) does a small TCP probe while jobs are active.
+               When the network comes back after a seen outage, jobs that stopped because
+               of a network error (state retrying/failed) are queued again at once.
+               Jobs you paused are never touched. Per-job backoff 1m,2m,4m.. (max 1h),
+               at most 12 per day. config set auto_resume off disables it.
+               Log: ~/.local/share/aria-dl/autoresume.log
 Bulk         : resume failed re-queues failed and retrying jobs. resume paused re-queues
                paused jobs. resume all is paused, failed, waiting, and retrying.
                remove failed / remove complete forget those job records only.
@@ -96,7 +103,7 @@ JSON never includes cookie values or proxy usernames/passwords. Proxy fields are
 import argparse, errno, fcntl, hashlib, json, os, random, re, signal, socket, subprocess, sys, tempfile, time, shutil, datetime
 from urllib.parse import urlparse
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 # Distinct, stable process statuses. Plain queries stay 0 when the id exists.
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -170,7 +177,8 @@ def is_hls_url(src):
         path = src
     return bool(HLS_EXT.search(path) or HLS_EXT.search(src))
 
-CONFIG_KEYS = ("youtube_proxy", "proxy", "cookies_from_browser", "bt_metadata_timeout", "stall_timeout")
+CONFIG_KEYS = ("youtube_proxy", "proxy", "cookies_from_browser", "bt_metadata_timeout", "stall_timeout",
+               "auto_resume", "net_probe_hosts", "net_probe_interval", "auto_resume_gap", "auto_resume_max_per_day")
 YTP = re.compile(r"\[download\]\s+([\d.]+)% of\s+~?\s*([\d.]+\w*B)(?: at\s+([\d.]+\w*B/s|Unknown B/s))?(?: ETA (\S+))?")
 COOKIES = os.path.join(BASE, "cookies", "youtube.txt")
 PROG = re.compile(r"\[#\w+ ([\d.]+\w*B)/([\d.]+\w*B)(?:\((\d+)%\))? CN:(\d+)(?: SD:(\d+))? DL:([\d.]+\w*B)(?: UL:[\d.]+\w*B(?:\([\d.]+\w*B\))?)?(?: ETA:(\S+?))?\]")
@@ -280,6 +288,22 @@ NET_MARKERS = (
     "connection refused",
     "timed out",
     "unable to download api page",
+    "network is down",
+    "could not resolve host",
+    "nodename nor servname",
+    "getaddrinfo failed",
+    "failed to establish a new connection",
+    "connection aborted",
+    "remote end closed connection",
+    "read timed out",
+    "max retries exceeded",
+    "temporary failure in name resolution",
+    "errno 50",
+    "errno 51",
+    "errno 60",
+    "errno 61",
+    "errno 65",
+    "transporterror",
 )
 def jdir(i): return os.path.join(JOBS, i)
 def load(i):
@@ -648,8 +672,9 @@ def maybe_refresh_cookies():
 def cookies_db_blocked(job_id, browser_spec):
     return tcc_blocked(recent_log(job_id), split_spec(browser_spec or "")[0])
 def mark_stopped(j, code):
-    j["exit_code"] = code; j["pid"] = None; j["ended"] = now()
+    j["exit_code"] = code; j["pid"] = None; j["ended"] = now(); j["ended_ts"] = time.time()
     if code == 0:
+        j["stop_cause"] = None
         j["next_retry_ts"] = j["next_retry_at"] = None
         j["last_error"] = None
         j["state"] = "complete"
@@ -670,6 +695,11 @@ def mark_stopped(j, code):
         j["last_error"] = "network"
     elif j.get("last_error") in ("youtube_bot_check", "network"):
         j["last_error"] = None
+    if j.get("last_error") != "youtube_bot_check" and network_stop(j, code):
+        j["last_error"] = "network"
+        j["stop_cause"] = "network"
+    else:
+        j["stop_cause"] = "error"
     limit = retry_limit(j); count = int(j.get("retry_count") or 0); j["max_retries"] = limit
     if limit > 0 and count < limit:
         count += 1
@@ -692,6 +722,225 @@ def mark_dependency(j, tool):
              last_error="dependency_missing", missing_tool=tool,
              next_retry_ts=None, next_retry_at=None)
     save(j)
+
+# ---- network watch and auto-resume after recovery (0.8.0) ----
+# tick probes reachability with plain TCP connects (no proxy, no HTTP). On a down -> up
+# transition it queues jobs whose stop_cause is "network". Jobs the user paused are
+# state "paused" with paused_by="user" and are never selected.
+NET_PROBE_DEFAULT = ("1.1.1.1:443", "8.8.8.8:53", "223.5.5.5:53", "9.9.9.9:443")
+NET_PROBE_INTERVAL_DEFAULT = 30
+AUTO_RESUME_GAP_DEFAULT = 60
+AUTO_RESUME_DAILY_DEFAULT = 12
+ARIA2_NET_CODES = (2, 6, 19)  # aria2: timeout, network problem, name resolution failed
+OFF_WORDS = ("0", "off", "false", "no", "disable", "disabled", "none")
+
+def net_state_path(): return os.path.join(BASE, ".net-state.json")
+def autoresume_log_path(): return os.path.join(BASE, "autoresume.log")
+
+def ar_log(msg):
+    path = autoresume_log_path()
+    try:
+        os.makedirs(BASE, exist_ok=True)
+        try:
+            if os.path.getsize(path) > 262144:
+                with open(path, "rb") as f:
+                    f.seek(-131072, 2); tail = f.read()
+                with open(path, "wb") as f: f.write(tail[tail.find(b"\n") + 1:])
+        except OSError:
+            pass
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (now(), redact(msg)))
+    except OSError:
+        pass
+
+def auto_resume_enabled():
+    raw = load_config().get("auto_resume")
+    if raw is None: raw = os.environ.get("ARIA_DL_AUTO_RESUME")
+    if raw is None: return True
+    return str(raw).strip().lower() not in OFF_WORDS
+
+def parse_probe_targets(raw):
+    found = []
+    for part in re.split(r"[,\s]+", str(raw or "")):
+        part = part.strip()
+        if not part: continue
+        host, sep, port = part.rpartition(":")
+        if not sep or not host or host.endswith(":"):
+            host, port = part, "443"
+        host = host.strip("[]")
+        try: num = int(port)
+        except ValueError: continue
+        if host and 0 < num < 65536: found.append((host, num))
+    return found
+
+def probe_targets():
+    raw = load_config().get("net_probe_hosts")
+    if raw is None: raw = os.environ.get("ARIA_DL_NET_PROBE_HOSTS")
+    found = parse_probe_targets(raw) if raw else []
+    return found or parse_probe_targets(",".join(NET_PROBE_DEFAULT))
+
+def net_probe(targets=None, timeout=1.5):
+    """True if any target accepts a TCP connection. Direct sockets only, never a proxy."""
+    for host, port in (targets or probe_targets()):
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
+def read_net_state():
+    try:
+        with open(net_state_path()) as f: data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def write_net_state(data):
+    os.makedirs(BASE, exist_ok=True)
+    tmp = net_state_path() + ".tmp"
+    with open(tmp, "w") as f: json.dump(data, f)
+    os.replace(tmp, net_state_path())
+
+def net_was_down_since(ts):
+    st = read_net_state()
+    if st.get("state") == "down": return True
+    last_down = st.get("last_down")
+    return type(last_down) in (int, float) and type(ts) in (int, float) and last_down >= ts
+
+def is_aria2_engine_job(j):
+    if j.get("kind") in ("media", "hls", "gallery"): return False
+    return not (j.get("engine") == "rqbit" and is_bt_job(j))
+
+def network_stop(j, code=None):
+    """Did this run end because of the network? Log markers, aria2 network exit codes,
+    or the probe saw the network down while the run was active."""
+    if saw_network(j["id"]): return True
+    if type(code) is int and code in ARIA2_NET_CODES and is_aria2_engine_job(j): return True
+    return net_was_down_since(j.get("started_ts"))
+
+def auto_resume_hist(j, now_ts):
+    return [t for t in (j.get("auto_resume_hist") or []) if type(t) in (int, float) and 0 <= now_ts - t < 86400]
+
+def auto_resume_block(j, now_ts=None):
+    """None when a network recovery may queue this job again; otherwise the reason it may not."""
+    now_ts = now_ts or time.time()
+    if j.get("state") not in ("retrying", "failed"): return "state"
+    if j.get("paused_by"): return "user_paused"
+    if j.get("stop_cause") != "network": return "not_network"
+    if j.get("auto_resume") is False: return "job_off"
+    if not auto_resume_enabled(): return "off"
+    hist = auto_resume_hist(j, now_ts)
+    if len(hist) >= cfg_int("auto_resume_max_per_day", AUTO_RESUME_DAILY_DEFAULT): return "daily_cap"
+    if hist and now_ts - max(hist) < min(3600, 60 * 2 ** (len(hist) - 1)): return "backoff"
+    return None
+
+def auto_resume_state(j):
+    """ps/status label: armed, backoff, daily_cap, off, or None when not a network stop."""
+    if j.get("stop_cause") != "network" or j.get("state") not in ("retrying", "failed"): return None
+    why = auto_resume_block(j)
+    if why is None: return "armed"
+    if why in ("job_off", "off"): return "off"
+    if why == "user_paused": return None
+    return why
+
+def auto_resume_jobs(now_ts):
+    resumed = []
+    for i in sorted(os.listdir(JOBS)) if os.path.isdir(JOBS) else []:
+        try: j = load(i)
+        except Exception: continue
+        why = auto_resume_block(j, now_ts)
+        if why is None:
+            prev = j["state"]
+            j["auto_resume_hist"] = (auto_resume_hist(j, now_ts) + [now_ts])[-24:]
+            j["auto_resumed_at"] = now()
+            if prev == "failed": j["retry_count"] = 0
+            j["next_retry_ts"] = j["next_retry_at"] = None
+            j["state"] = "queued"
+            save(j)
+            resumed.append(j["id"])
+            ar_log("auto-resume %s (was %s, %s)" % (j["id"], prev, j.get("last_error") or "network"))
+        elif j.get("stop_cause") == "network" and why not in ("state", "not_network"):
+            ar_log("skip %s (%s)" % (j["id"], why))
+    return resumed
+
+def net_watch(jobs, now_ts=None, probe=None):
+    """Probe at most every net_probe_interval seconds while jobs are active, record up/down,
+    and on recovery queue network-stopped jobs, at most once per auto_resume_gap seconds."""
+    now_ts = now_ts or time.time()
+    st = read_net_state()
+    active = [j for j in jobs if j.get("state") in ("running", "queued", "retrying")
+              or (j.get("state") == "failed" and j.get("stop_cause") == "network")]
+    if not active and not st.get("pending"): return st
+    checked = st.get("checked")
+    fresh_net_stop = any(j.get("stop_cause") == "network" and type(j.get("ended_ts")) in (int, float)
+                         and (type(checked) not in (int, float) or j["ended_ts"] > checked) for j in jobs)
+    due = (type(checked) not in (int, float) or not (0 <= now_ts - checked < cfg_int("net_probe_interval", NET_PROBE_INTERVAL_DEFAULT))
+           or fresh_net_stop)
+    if due:
+        up = (probe or net_probe)()
+        prev = st.get("state")
+        st["checked"] = now_ts
+        if up:
+            st["last_up"] = now_ts
+            if prev == "down":
+                since = st.get("since")
+                ar_log("network up after %ss down" % (int(now_ts - since) if type(since) in (int, float) else "?"))
+                st["pending"] = True
+                st["recoveries"] = int(st.get("recoveries") or 0) + 1
+                st["since"] = now_ts
+            elif prev != "up":
+                st["since"] = now_ts
+            st["state"] = "up"
+        else:
+            st["last_down"] = now_ts
+            if prev != "down":
+                ar_log("network down (no probe target reachable)")
+                st["since"] = now_ts
+            st["state"] = "down"
+        write_net_state(st)
+    if st.get("state") == "up" and st.get("pending"):
+        last = st.get("last_resume_ts")
+        if type(last) in (int, float) and 0 <= now_ts - last < cfg_int("auto_resume_gap", AUTO_RESUME_GAP_DEFAULT):
+            return st
+        st["pending"] = False
+        st["last_resume_ts"] = now_ts
+        st["last_resumed"] = auto_resume_jobs(now_ts) if auto_resume_enabled() else []
+        if not auto_resume_enabled(): ar_log("auto-resume disabled; nothing queued")
+        write_net_state(st)
+    return st
+
+def net_info(check=False):
+    st = read_net_state()
+    def stamp(ts):
+        return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if type(ts) in (int, float) else None
+    jobs = saved_jobs()
+    info = {
+        "enabled": auto_resume_enabled(),
+        "state": st.get("state") or "unknown",
+        "since": stamp(st.get("since")),
+        "checked": stamp(st.get("checked")),
+        "last_down": stamp(st.get("last_down")),
+        "recoveries": int(st.get("recoveries") or 0),
+        "pending": bool(st.get("pending")),
+        "last_resumed": st.get("last_resumed") or [],
+        "probe_targets": ["%s:%s" % t for t in probe_targets()],
+        "probe_interval": cfg_int("net_probe_interval", NET_PROBE_INTERVAL_DEFAULT),
+        "armed": sorted(j["id"] for j in jobs if auto_resume_state(j) == "armed"),
+        "held": sorted(j["id"] for j in jobs if auto_resume_state(j) in ("backoff", "daily_cap", "off")),
+        "log": autoresume_log_path(),
+    }
+    if check: info["reachable_now"] = net_probe()
+    return info
+
+def print_net_info(info):
+    print("network: %s%s" % (info["state"], (" since " + info["since"]) if info.get("since") else ""))
+    if "reachable_now" in info: print("probe now: %s" % ("reachable" if info["reachable_now"] else "unreachable"))
+    print("auto-resume: %s  recoveries: %s  last outage seen: %s" % (
+        "on" if info["enabled"] else "off", info["recoveries"], info.get("last_down") or "-"))
+    print("armed (restart when the network is back): %s" % (" ".join(info["armed"]) or "-"))
+    if info["held"]: print("held by backoff/cap/off: %s" % " ".join(info["held"]))
+    print("log: %s" % info["log"])
 
 
 def is_bt_job(j):
@@ -1190,6 +1439,7 @@ def running_processes():
             "max_retries": retry_limit(j),
             "next_retry_at": j.get("next_retry_at"),
             "last_error": j.get("last_error"),
+            "auto_resume": auto_resume_state(j),
         }
         rows.append(row)
         seen_ids.add(j["id"])
@@ -1201,6 +1451,7 @@ def running_processes():
             r.setdefault("max_retries", retry_limit(by_id[jid]))
             r.setdefault("next_retry_at", by_id[jid].get("next_retry_at"))
             r.setdefault("last_error", by_id[jid].get("last_error"))
+            r.setdefault("auto_resume", auto_resume_state(by_id[jid]))
     rows.sort(key=lambda r: (0 if not r.get("orphan") else 1, 0 if r.get("state") != "retrying" else 1, r.get("id") or ""))
     return rows
 
@@ -1236,6 +1487,8 @@ def format_ps_line(v):
     lab = retry_label(v)
     if lab:
         flag = " " + lab + flag
+    if v.get("auto_resume"):
+        flag += " auto-resume:%s" % v["auto_resume"]
     return "%s  %s  %s  pid:%s  up:%s  %s  %s%s" % (
         v.get("id"),
         (v.get("run_state") or v.get("state") or "").ljust(12),
@@ -1403,6 +1656,16 @@ def selftest():
         plist = render_sub_plist(3)
         check(SUB_PLIST_LABEL in plist and "StartCalendarInterval" in plist and "<integer>3</integer>" in plist, "sub plist render")
         check("com.damomind.aria-dl</string>" not in plist, "sub plist must not mention the existing tick agent")
+        # auto-resume classification (pure; no probe, no jobs touched)
+        check(parse_probe_targets("1.1.1.1:443, [::1]:53 bad:x host") == [("1.1.1.1", 443), ("::1", 53), ("host", 443)], "probe target parsing")
+        base_job = {"id": "ar000000", "kind": "url", "state": "retrying", "stop_cause": "network"}
+        check(auto_resume_block(dict(base_job), 1000.0) in (None, "off"), "network retrying job should be armed")
+        check(auto_resume_block(dict(base_job, state="paused", paused_by="user"), 1000.0) == "state", "paused job must not auto-resume")
+        check(auto_resume_block(dict(base_job, paused_by="user"), 1000.0) == "user_paused", "user pause must block auto-resume")
+        check(auto_resume_block(dict(base_job, stop_cause="stalled"), 1000.0) == "not_network", "plain stall is not a network stop")
+        check(auto_resume_block(dict(base_job, auto_resume=False), 1000.0) == "job_off", "per-job opt-out ignored")
+        check(auto_resume_block(dict(base_job, auto_resume_hist=[990.0]), 1000.0) in ("backoff", "off"), "per-job backoff missing")
+        check(is_aria2_engine_job({"kind": "url"}) and not is_aria2_engine_job({"kind": "media"}), "aria2 exit codes only for aria2 jobs")
     finally:
         globals()["BASE"], globals()["JOBS"], globals()["LOCK"], globals()["COOKIES"], globals()["WAKE"] = saved
         shutil.rmtree(tmp2, ignore_errors=True)
@@ -1752,6 +2015,8 @@ def maybe_mark_stalled(j):
     if now_ts - marked < stall_timeout():
         return False
     j["last_error"] = "stalled"
+    j["stop_cause"] = "network" if net_was_down_since(marked) else "stalled"
+    j["ended_ts"] = now_ts
     save(j)
     # stop first (persists paused-like), then convert to retrying
     stop(j, "retrying")
@@ -2188,7 +2453,7 @@ def launch(j, d, args):
                      next_retry_ts=None, next_retry_at=None)
             save(j)
         return
-    j.update(state="running", pid=p.pid, started=now(), started_ts=time.time()); save(j)
+    j.update(state="running", pid=p.pid, started=now(), started_ts=time.time(), stop_cause=None); save(j)
 
 def signal_pid(pid, sig):
     try:
@@ -2265,6 +2530,9 @@ def view(j):
     v["next_retry_at"] = j.get("next_retry_at")
     v["last_error"] = j.get("last_error")
     v["missing_tool"] = j.get("missing_tool")
+    v["stop_cause"] = j.get("stop_cause")
+    v["paused_by"] = j.get("paused_by")
+    v["auto_resume"] = auto_resume_state(j)
     v["cookies_from_browser"] = browser_for(j)
     raw_proxy = j.get("proxy_used") if "proxy_used" in j else resolved_proxy(j)
     v["proxy"] = proxy_hostport(raw_proxy) if raw_proxy else None
@@ -2295,7 +2563,9 @@ def job_hint(v):
     if err == "dependency_missing":
         tool = v.get("missing_tool") or "aria2c or yt-dlp"
         return "Missing %s. Install it, then `aria-dl resume %s`." % (tool, jid)
-    if err == "network":
+    if err == "network" or (v.get("stop_cause") == "network" and state in ("retrying", "failed")):
+        if v.get("auto_resume") == "armed":
+            return "Network error. It restarts as soon as the network is back, or at the next retry; `aria-dl resume %s` restarts it now." % jid
         return "Network error. Remaining attempts retry on their own; otherwise `aria-dl resume %s`." % jid
     if state == "failed":
         return "Failed. Read `aria-dl log %s`, then `aria-dl resume %s`." % (jid, jid)
@@ -2336,6 +2606,11 @@ def tick():
         fcntl.flock(lf, fcntl.LOCK_EX)
         jobs = all_jobs()
         night = None
+        try:
+            net_watch(jobs)
+        except Exception as e:  # never let the probe break scheduling
+            ar_log("net watch error: %s" % e)
+        jobs = all_jobs()
         for j in jobs:
             if j.get("state") == "running":
                 maybe_rqbit_fallback(j)
@@ -2584,6 +2859,8 @@ def build_parser():
     rsu.add_argument("site"); rsu.add_argument("key", nargs="?")
     sp.add_parser("selftest", parents=[common], help="dry-run checks for BT defaults, routing, cookies, rules, and ps")
     sp.add_parser("tick", parents=[common], help="start queued jobs (used by the scheduler)")
+    nt = sp.add_parser("net", parents=[common], help="network watch and auto-resume state")
+    nt.add_argument("--check", action="store_true", help="probe now and report reachability (does not change jobs)")
     sp.add_parser("help", parents=[common], help="show where the usage guide (README) lives")
     sp.add_parser("version", parents=[common], help="version and whether aria2c, yt-dlp, ffmpeg, gallery-dl, and rqbit are on PATH")
     sp.add_parser("schema", parents=[common], help="JSON schema for results and exit codes")
@@ -2654,6 +2931,8 @@ def tool_list():
                "wait": _bool("Block until complete or failed."),
                "timeout": {"type": "number", "minimum": 0, "description": "Seconds to wait. 0 checks once. Omit to wait without a limit."}},
               ["ids"], ["status"], ["ids"], {"wait": "--wait", "timeout": "--timeout"}),
+        _tool("net", "Network watch and auto-resume state: up/down, last outage, and which jobs restart on recovery. check probes now without changing jobs.",
+              {"check": _bool("Probe now.")}, [], ["net"], None, {"check": "--check"}),
         _tool("pause", "Pause running, queued, waiting, or retrying jobs. Pass all to pause every one of those.",
               {"ids": _strs("Job ids, or the selector all.")}, ["ids"], ["pause"], ["ids"]),
         _tool("resume", "Queue jobs again. failed includes retrying. all is paused, failed, waiting, and retrying. Resets the retry counter on failed and retrying jobs.",
@@ -2723,6 +3002,9 @@ def schema_document():
             "url": {"type": ["string", "null"], "description": "Source when it is a URL or magnet. Null for a local torrent path."},
             "source": {"type": ["string", "null"], "description": "Source with URL userinfo removed."},
             "kind": {"type": "string", "enum": ["magnet", "media", "url", "torrent"]},
+            "stop_cause": {"type": ["string", "null"], "description": "Why the last run ended: network, stalled, error, or null."},
+            "paused_by": {"type": ["string", "null"], "description": "user when paused with aria-dl pause. Auto-resume never touches these."},
+            "auto_resume": {"type": ["string", "null"], "description": "armed (restarts on network recovery), backoff, daily_cap, off, or null when not a network stop."},
             "state": {"type": "string", "enum": ["queued", "running", "waiting", "retrying", "paused", "complete", "failed", "removed"]},
             "progress": progress,
             "bytes": {"type": "object", "properties": {"done": {"type": ["integer", "null"]}, "total": {"type": ["integer", "null"]}}},
@@ -2765,6 +3047,7 @@ def schema_document():
             "cookies_status": "{path, exists, mtime, age_seconds, cookie_count, login, earliest_expiry, hint}. No cookie names or values.",
             "cookies_refresh": "{ok, browser, cookie_count, login, path} or {ok:false, error, hint?}.",
             "version": "{name, version, python, dependencies:{aria2c, yt-dlp, ffmpeg}}.",
+            "net": "{enabled, state (up|down|unknown), since, checked, last_down, recoveries, pending, last_resumed[], probe_targets[], probe_interval, armed[], held[], log}; --check adds reachable_now.",
             "error": "{ok:false, error, message, hint?}. error is usage, not_found, or cancelled.",
         },
         "exit_codes": {
@@ -2788,6 +3071,8 @@ def schema_document():
             "ARIA_DL_PROXY": "yt-dlp proxy for every media job.",
             "ARIA_DL_COOKIES_FROM_BROWSER": "Browser spec. Not cookie values.",
             "ARIA_DL_PATH": "Tool search path used instead of the built-in default. The caller PATH is still appended for downloads.",
+            "ARIA_DL_AUTO_RESUME": "off disables auto-resume after network recovery when config auto_resume is unset.",
+            "ARIA_DL_NET_PROBE_HOSTS": "Comma list of host:port TCP probe targets when config net_probe_hosts is unset.",
         },
     }
 
@@ -2935,6 +3220,7 @@ def no_match(as_json):
 def queue_resume(j):
     if j["state"] in ("failed", "retrying"): j["retry_count"] = 0
     j["next_retry_ts"] = j["next_retry_at"] = None
+    j.pop("paused_by", None); j.pop("paused_ts", None)
     j["state"] = "queued"
     save(j)
 def config_show(key, value):
@@ -3139,6 +3425,8 @@ def dispatch(o):
         for j in targets:
             stop(j, "paused")
             j["next_retry_ts"] = j["next_retry_at"] = None
+            j["paused_by"] = "user"
+            j["paused_ts"] = time.time()
             save(j)
         views = [view(j) for j in targets]
         out(views if (len(o.ids) > 1 or o.ids == ["all"]) else (views[0] if views else []), OUT_JSON)
@@ -3224,5 +3512,9 @@ def dispatch(o):
     elif o.cmd == "tools":
         emit(tools_document())
     elif o.cmd == "tick": tick()
+    elif o.cmd == "net":
+        info = net_info(check=o.check)
+        if OUT_JSON: emit(info)
+        else: print_net_info(info)
 
 if __name__ == "__main__": main()

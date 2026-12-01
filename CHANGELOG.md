@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0 — 2026-12-01
+
+- 新增**断网恢复后自动续传**：`tick` 在有活动任务时用直连 TCP 探测网络（不走代理，默认最多每 30 秒一次），发现“断开 → 恢复”后，立即重新排队因网络原因停下的 `retrying` / `failed` 任务。
+- 任务新增 `stop_cause`（`network` / `stalled` / `error`）。网络原因的判定：日志里的连接/DNS/超时错误、aria2 退出码 2/6/19，或运行期间探测到过断网。网络正常时的 BT 停滞不算。
+- `pause` 会记录 `paused_by: user`；自动续传永远不碰手动暂停的任务，`resume` 时清除。
+- 限流：恢复处理之间至少 60 秒（`auto_resume_gap`）；同一任务按 1/2/4… 分钟（最长 1 小时）退避，每天最多 12 次（`auto_resume_max_per_day`）。`config set auto_resume off` 可关闭。
+- 新增 `aria-dl net [--check]`；`ps` / `status` 显示 `auto_resume`（`armed` / `backoff` / `daily_cap` / `off`）。日志写在 `autoresume.log`。
+- 识别更多 yt-dlp / gallery-dl 的网络错误文本（DNS 失败、连接中断、`Errno 50/51/60/61/65` 等）。
+
 ## 0.7.0 — 2026-11-30
 
 - Instagram / X / Pinterest 图集默认走 gallery-dl；加 `--media` 仍可强制用 yt-dlp 下视频。

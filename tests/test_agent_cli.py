@@ -55,6 +55,7 @@ class AriaDlAgentTests(unittest.TestCase):
         child["ARIA_DL_HOME"] = self.home
         child["ARIA_DL_MAX_MEDIA"] = "0"
         child["ARIA_DL_MAX_ARIA"] = "0"
+        child["ARIA_DL_NET_PROBE_HOSTS"] = "127.0.0.1:9"  # never probe the real network
         child["PATH"] = os.environ.get("PATH", "")
         if env:
             child.update(env)
@@ -495,6 +496,107 @@ class AriaDlAgentTests(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=5), 0)
         proc.stdout.close()
         proc.stderr.close()
+
+
+    def make_job(self, mod, job_id, **fields):
+        job = {"id": job_id, "source": "https://example.com/%s.bin" % job_id, "kind": "url", "dir": self.home,
+               "when": "now", "state": "retrying", "created": "2026-12-01 00:00:00"}
+        job.update(fields)
+        os.makedirs(mod.jdir(job_id), exist_ok=True)
+        mod.save(job)
+        return job
+
+    def test_auto_resume_only_network_stops_after_recovery(self):
+        mod = load_module(self.home)
+        mod.save_config({"net_probe_interval": "0"})
+        t0 = 1_000_000.0
+        self.make_job(mod, "aaaa0001", state="retrying", stop_cause="network", last_error="network",
+                       retry_count=2, next_retry_ts=t0 + 3000)
+        self.make_job(mod, "aaaa0002", state="failed", stop_cause="network", last_error="network", retry_count=5)
+        self.make_job(mod, "aaaa0003", state="paused", stop_cause="network", last_error="network", paused_by="user")
+        self.make_job(mod, "aaaa0004", state="retrying", kind="magnet", stop_cause="stalled", last_error="stalled")
+        self.make_job(mod, "aaaa0005", state="failed", stop_cause="error", last_error=None)
+        jobs = [mod.load(i) for i in sorted(os.listdir(mod.JOBS))]
+        st = mod.net_watch(jobs, now_ts=t0, probe=lambda: False)
+        self.assertEqual(st["state"], "down")
+        self.assertEqual(mod.load("aaaa0001")["state"], "retrying")
+        jobs = [mod.load(i) for i in sorted(os.listdir(mod.JOBS))]
+        st = mod.net_watch(jobs, now_ts=t0 + 40, probe=lambda: True)
+        self.assertEqual(st["state"], "up")
+        self.assertEqual(sorted(st["last_resumed"]), ["aaaa0001", "aaaa0002"])
+        self.assertEqual(mod.load("aaaa0001")["state"], "queued")
+        self.assertIsNone(mod.load("aaaa0001")["next_retry_ts"])
+        self.assertEqual(mod.load("aaaa0002")["state"], "queued")
+        self.assertEqual(mod.load("aaaa0002")["retry_count"], 0)
+        self.assertEqual(mod.load("aaaa0003")["state"], "paused")
+        self.assertEqual(mod.load("aaaa0004")["state"], "retrying")
+        self.assertEqual(mod.load("aaaa0005")["state"], "failed")
+        with open(mod.autoresume_log_path(), encoding="utf-8") as fh:
+            log = fh.read()
+        self.assertIn("network down", log)
+        self.assertIn("auto-resume aaaa0001", log)
+        self.assertNotIn("aaaa0003", log)
+
+        # A second flap inside auto_resume_gap stays pending, then runs; per-job backoff applies.
+        mod.save(dict(mod.load("aaaa0001"), state="retrying", stop_cause="network"))
+        jobs = [mod.load(i) for i in sorted(os.listdir(mod.JOBS))]
+        mod.net_watch(jobs, now_ts=t0 + 80, probe=lambda: False)
+        st = mod.net_watch(jobs, now_ts=t0 + 90, probe=lambda: True)
+        self.assertTrue(st["pending"])
+        self.assertEqual(mod.load("aaaa0001")["state"], "retrying")
+        self.assertEqual(mod.auto_resume_state(mod.load("aaaa0001")), "armed")
+        st = mod.net_watch(jobs, now_ts=t0 + 101, probe=lambda: True)
+        self.assertFalse(st["pending"])
+        self.assertEqual(mod.load("aaaa0001")["state"], "queued")
+        self.assertEqual(len(mod.load("aaaa0001")["auto_resume_hist"]), 2)
+        mod.save(dict(mod.load("aaaa0001"), state="retrying", stop_cause="network"))
+        self.assertEqual(mod.auto_resume_block(mod.load("aaaa0001"), t0 + 150), "backoff")
+
+    def test_auto_resume_can_be_disabled(self):
+        mod = load_module(self.home)
+        mod.save_config({"auto_resume": "off"})
+        self.make_job(mod, "bbbb0001", state="retrying", stop_cause="network", last_error="network")
+        jobs = [mod.load("bbbb0001")]
+        mod.net_watch(jobs, now_ts=1000.0, probe=lambda: False)
+        st = mod.net_watch(jobs, now_ts=1100.0, probe=lambda: True)
+        self.assertEqual(st["last_resumed"], [])
+        self.assertEqual(mod.load("bbbb0001")["state"], "retrying")
+        self.assertEqual(mod.auto_resume_state(mod.load("bbbb0001")), "off")
+
+    def test_stop_classification(self):
+        mod = load_module(self.home)
+        url_job = self.make_job(mod, "cccc0001", state="running", started_ts=time.time() - 5)
+        mod.mark_stopped(url_job, 6)
+        self.assertEqual((url_job["stop_cause"], url_job["last_error"], url_job["state"]), ("network", "network", "retrying"))
+        media = self.make_job(mod, "cccc0002", kind="media", state="running", started_ts=time.time() - 5)
+        mod.mark_stopped(media, 2)
+        self.assertEqual(media["stop_cause"], "error")
+        logged = self.make_job(mod, "cccc0003", kind="media", state="running", started_ts=time.time() - 5)
+        with open(os.path.join(mod.jdir("cccc0003"), "aria2.log"), "w") as fh:
+            fh.write("==== start x ====\nERROR: Unable to download webpage: <urlopen error [Errno 61] Connection refused>\n")
+        mod.mark_stopped(logged, 1)
+        self.assertEqual(logged["stop_cause"], "network")
+        seen_down = self.make_job(mod, "cccc0004", kind="gallery", state="running", started_ts=time.time() - 50)
+        mod.write_net_state({"state": "up", "last_down": time.time() - 10})
+        mod.mark_stopped(seen_down, 1)
+        self.assertEqual(seen_down["stop_cause"], "network")
+
+    def test_pause_records_origin_and_net_command(self):
+        _, body = self.add("https://example.com/pause-me.bin")
+        jid = body["id"]
+        paused = self.parse(self.run_cli(["pause", jid, "--json"]))
+        self.assertEqual(paused["paused_by"], "user")
+        self.assertIsNone(paused["auto_resume"])
+        resumed = self.parse(self.run_cli(["resume", jid, "--json"]))
+        self.assertIsNone(resumed["paused_by"])
+        info = self.parse(self.run_cli(["net", "--json"]))
+        for key in ("enabled", "state", "recoveries", "armed", "probe_targets", "log"):
+            self.assertIn(key, info)
+        self.assertEqual(info["probe_targets"], ["127.0.0.1:9"])
+        checked = self.parse(self.run_cli(["net", "--check", "--json"]))
+        self.assertFalse(checked["reachable_now"])
+        tools = {t["name"] for t in self.parse(self.run_cli(["tools", "--json"]))["tools"]}
+        self.assertIn("net", tools)
 
 
 if __name__ == "__main__":

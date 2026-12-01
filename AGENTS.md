@@ -79,6 +79,17 @@ python3 examples/mcp_server.py
 - Download only URLs the user asked for.
 - `ARIA_DL_HOME` isolates state. The default is `~/.local/share/aria-dl`. Leave the LaunchAgent on `aria-dl tick` without `ARIA_DL_JSON`. The optional nightly subscription agent is `com.damomind.aria-dl-sub` (`aria-dl sub fetch` at 03:00) and must not replace `com.damomind.aria-dl`.
 
+## Auto-resume after network recovery
+
+`tick` probes with direct TCP connects (no proxy) while jobs are active, at most every `net_probe_interval` seconds (default 30). On a down to up transition it queues `retrying` and `failed` jobs whose `stop_cause` is `network`. `failed` jobs get `retry_count` reset.
+
+- `stop_cause` is `network` when the log shows a connection, DNS, or timeout error, when aria2 exits 2, 6, or 19, or when the probe saw the network down during the run. A stall counts only if the probe saw an outage during the stall window. A BT stall on a healthy network is `stalled` and is never auto-resumed.
+- `pause` sets `paused_by: "user"`. `resume` clears it. Auto-resume never selects paused jobs.
+- Limits: one recovery pass per `auto_resume_gap` seconds (default 60). Per job, the backoff is 1, 2, 4 minutes and so on, up to 1 hour, with at most `auto_resume_max_per_day` (default 12) auto-resumes in 24 hours.
+- `config set auto_resume off`, or `ARIA_DL_AUTO_RESUME=off` when the config key is unset, disables it. `net_probe_hosts` (or `ARIA_DL_NET_PROBE_HOSTS`) is a comma list of `host:port`.
+- `aria-dl net --json` returns `{enabled, state, since, checked, last_down, recoveries, pending, last_resumed, probe_targets, probe_interval, armed, held, log}`. `--check` adds `reachable_now` and changes nothing.
+- Job objects and `ps` rows include `stop_cause` and `auto_resume` (`armed`, `backoff`, `daily_cap`, `off`, or null). Job objects also include `paused_by`. The log is `autoresume.log` in `ARIA_DL_HOME`.
+
 ## State
 
 `queued`, `running`, `waiting` (night window), `retrying`, `paused`, `complete`, `failed`.

@@ -1,6 +1,6 @@
 # aria-dl
 
-给人用、也给 AI agent 用的单文件下载队列。当前版本 **0.7.0**。
+给人用、也给 AI agent 用的单文件下载队列。当前版本 **0.8.0**。
 
 支持 BT / 磁力链接（aria2c，metadata 久无进展时自动改用 rqbit）、HTTP(S) 直链、HLS/DASH（`.m3u8` / `.mpd`）、视频站点（yt-dlp），以及 Instagram / X / Pinterest 图集（gallery-dl）。终端里是一行状态；加 `--json` 则 stdout 只有一份 JSON。完整命令见 `aria-dl --help`，文档位置见 `aria-dl help`。
 
@@ -141,6 +141,30 @@ aria-dl config set stall_timeout 1200         # 秒，默认 1200
 aria-dl add SOURCE --retries 5
 ```
 
+## 断网恢复后自动续传
+
+Mac 的网络经常掉线。0.8.0 起，调度（LaunchAgent 每 60 秒一次的 `aria-dl tick`，以及每个任务退出时的 tick）会在**有活动任务时**做一次很轻的连通性探测：直接对几个公共地址发起 TCP 连接（默认 `1.1.1.1:443`、`8.8.8.8:53`、`223.5.5.5:53`、`9.9.9.9:443`，任意一个能连上即算“在线”；不走代理、不发 HTTP 请求），最多每 30 秒一次。
+
+- **判定为“因网络停下”的任务**（`stop_cause` = `network`）：日志里出现连接被拒、DNS 解析失败、超时、`Network is unreachable` 等字样；aria2 以网络类退出码 2 / 6 / 19 退出；或者任务运行期间探测到过断网。下载“停滞”的任务只有在停滞期间确实探测到断网时才算网络原因——网络一直正常、只是没人做种的 BT 停滞**不会**被自动续传。
+- **网络从断开恢复**时，这些处于 `retrying` / `failed` 的任务会立刻重新排队（不必等 2–60 分钟的退避），排队仍受并发上限约束；`failed` 的任务重试计数会清零。
+- **你手动 `pause` 的任务永远不会被自动续传**：暂停时会记下 `paused_by: user`，只有你自己 `aria-dl resume` 才会清掉。
+- 限流：两次“恢复处理”之间至少隔 `auto_resume_gap` 秒（默认 60，防止网络抖动时反复拉起）；同一任务连续自动续传的间隔按 1、2、4、8… 分钟递增（最长 1 小时），每 24 小时最多 `auto_resume_max_per_day` 次（默认 12）。
+- 日志：`~/.local/share/aria-dl/autoresume.log`（只记时间、断网/恢复、任务 id，不含 URL 参数之外的敏感信息，也不含 cookie）。
+
+```bash
+aria-dl net                 # 当前网络判断、上次断网时间、恢复时会自动续传的任务
+aria-dl net --check         # 立刻探测一次（只报告，不改任务）
+aria-dl ps                  # 等待重试的任务后面会显示 auto-resume:armed / backoff / daily_cap / off
+
+aria-dl config set auto_resume off              # 关闭（默认开启；也可用环境变量 ARIA_DL_AUTO_RESUME=off）
+aria-dl config set net_probe_hosts '1.1.1.1:443,8.8.8.8:53'   # 自定义探测目标
+aria-dl config set net_probe_interval 30        # 探测最小间隔（秒）
+aria-dl config set auto_resume_gap 60
+aria-dl config set auto_resume_max_per_day 12
+```
+
+注意：如果断网和恢复都发生在两次探测之间（不到半分钟），就不会触发“恢复”事件，任务照常按退避时间重试。aria2 下载 HTTP 直链时自身会无限重连，网络回来后通常自己就会继续，不需要这项功能介入。
+
 ## 频道订阅
 
 订阅 YouTube 或 Bilibili 频道 / 播放列表。用 download archive 避免重复添加。可安装每天 **03:00** 运行的 LaunchAgent `com.damomind.aria-dl-sub`（**不会**改已有的 `com.damomind.aria-dl` 或其他 LaunchAgent）：
@@ -210,7 +234,7 @@ aria-dl selftest
 
 ## 已知未充分实测的部分
 
-以下在 0.7.0 开发时只做了自检或有限试跑，线上行为可能因站点而异：
+以下在 0.7.0–0.8.0 开发时只做了自检或有限试跑，线上行为可能因站点而异：
 
 - 用 rqbit 对「一直拿不到 metadata 的真实磁链」做自动切换（开发时没有拿正在跑/已暂停的任务去试）。
 - Instagram / X 真实图集（通常需要 cookies）。
@@ -218,6 +242,7 @@ aria-dl selftest
 - Bilibili 订阅的在线拉取（YouTube 订阅 `--dry-run` 已试过）。
 - 真实任务卡住满 20 分钟后的自动重试。
 - 把站点规则套到一整个真实 YouTube 下载流程。
+- 断网恢复续传只用本机 HTTP 测试服务器模拟过断网（停掉服务器、探测目标指向它），没有真的关掉 Mac 的 Wi-Fi。
 
 ## 安全与隐私
 
