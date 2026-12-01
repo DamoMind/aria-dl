@@ -1,6 +1,6 @@
 # aria-dl
 
-给人用、也给 AI agent 用的单文件下载队列。当前版本 **0.8.0**。
+给人用、也给 AI agent 用的单文件下载队列。当前版本 **0.9.0**。
 
 支持 BT / 磁力链接（aria2c，metadata 久无进展时自动改用 rqbit）、HTTP(S) 直链、HLS/DASH（`.m3u8` / `.mpd`）、视频站点（yt-dlp），以及 Instagram / X / Pinterest 图集（gallery-dl）。终端里是一行状态；加 `--json` 则 stdout 只有一份 JSON。完整命令见 `aria-dl --help`，文档位置见 `aria-dl help`。
 
@@ -165,6 +165,31 @@ aria-dl config set auto_resume_max_per_day 12
 
 注意：如果断网和恢复都发生在两次探测之间（不到半分钟），就不会触发“恢复”事件，任务照常按退避时间重试。aria2 下载 HTTP 直链时自身会无限重连，网络回来后通常自己就会继续，不需要这项功能介入。
 
+## 隐私：下载完自动清理、端口只在下载时打开
+
+**下载完成后自动清理**（`privacy_cleanup`，默认 `immediate`）：任务成功完成后，下一次 `tick`（就是任务退出时那次）会删除该任务的日志、DHT 文件、aria2 控制文件（`.aria2`）、aria2 保存的 `<infohash>.torrent`、yt-dlp 的 `.part` / `.ytdl` / 分片残留，以及任务记录里的磁力链接 / URL / tracker / 请求头 / RPC 密钥等。**下载好的文件本身不动**。任务记录只留一个小存根：`id`、`state: complete`、`output_paths`（下好的文件路径），这样 `aria-dl status ID --wait` 仍能告诉你文件在哪；不想留存根就用 `aria-dl purge ID --forget`。
+
+```bash
+aria-dl config set privacy_cleanup immediate   # 默认：完成后立刻清
+aria-dl config set privacy_cleanup 1d          # 完成 1 天后再清（也可 6h、7d、30m）
+aria-dl config set privacy_cleanup off         # 不自动清
+
+aria-dl purge <ID>             # 手动清理一个已完成/已失败的任务
+aria-dl purge --all            # 清理所有已完成/已失败的任务
+aria-dl purge --all --forget   # 连存根也删掉
+aria-dl purge --all --dry-run  # 只看会清什么
+```
+
+`purge` 只处理 `complete`（已完成）和 `failed`（已失败、不再重试）的任务；`running`、`queued`、`waiting`、`paused`、`retrying` 的任务**一律跳过**（指名这样的任务时退出码为 1）。已失败的任务清理后记录整个删除，已下载的部分数据留在下载目录，但 `.aria2` 控制文件会删掉（之后无法续传）。用 `remove` 取消的任务本来就会删掉记录。
+
+**进行中任务的日志**：下载工具的输出会先经过 `aria-dl __logfilter` 再写进日志，URL 里的 `token`、`sig` / `signature`、`key`、`auth`、`X-Amz-Signature` 等查询参数值和 `Cookie:` / `Authorization:` 头会被替换成 `[redacted]`。`aria-dl log` 输出时也会再过滤一次。Cookie 永远不打印。
+
+**BT 端口只在下载时存在**：
+
+- aria2c 的 BT 监听端口、DHT UDP 端口、LPD 和本机 RPC 端口都属于这个 aria2c 进程；任务完成（`--seed-time=0` 不做种；由于开了本机 RPC，aria2 下完后不会自己退出，`tick` 发现 RPC 里已没有进行中的下载就会通过 RPC 让它正常退出——0.9.0 之前 aria2 的 BT 任务下完后会一直挂着、端口一直开着）、失败、暂停、删除时进程退出，端口随之关闭。暂停/删除会先发 SIGINT（让 aria2 保存控制文件），30 秒内没退出就强制结束，并清理工作目录在该任务目录下的残留 aria2c/rqbit 进程。
+- aria2 本身不支持 UPnP / NAT-PMP，所以不会在路由器上开映射。
+- rqbit 以 `--exit-on-finish` 运行（下完即退出，不做种），并加上 `--disable-http-api`（不开 HTTP API 端口）、`--disable-upnp-port-forward`（不做 UPnP 映射）、`--disable-dht-persistence`（不在磁盘留 DHT 状态）。在 0.9.0 之前，rqbit 下完后会一直做种、端口一直开着。
+
 ## 频道订阅
 
 订阅 YouTube 或 Bilibili 频道 / 播放列表。用 download archive 避免重复添加。可安装每天 **03:00** 运行的 LaunchAgent `com.damomind.aria-dl-sub`（**不会**改已有的 `com.damomind.aria-dl` 或其他 LaunchAgent）：
@@ -234,7 +259,7 @@ aria-dl selftest
 
 ## 已知未充分实测的部分
 
-以下在 0.7.0–0.8.0 开发时只做了自检或有限试跑，线上行为可能因站点而异：
+以下在 0.7.0–0.9.0 开发时只做了自检或有限试跑，线上行为可能因站点而异：
 
 - 用 rqbit 对「一直拿不到 metadata 的真实磁链」做自动切换（开发时没有拿正在跑/已暂停的任务去试）。
 - Instagram / X 真实图集（通常需要 cookies）。
@@ -242,6 +267,7 @@ aria-dl selftest
 - Bilibili 订阅的在线拉取（YouTube 订阅 `--dry-run` 已试过）。
 - 真实任务卡住满 20 分钟后的自动重试。
 - 把站点规则套到一整个真实 YouTube 下载流程。
+- 隐私清理与端口关闭只用本机生成的文件、本机 HTTP 服务器、本机 tracker + 本机做种的私有种子测过。
 - 断网恢复续传只用本机 HTTP 测试服务器模拟过断网（停掉服务器、探测目标指向它），没有真的关掉 Mac 的 Wi-Fi。
 
 ## 安全与隐私

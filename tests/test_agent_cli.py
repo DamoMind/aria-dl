@@ -599,5 +599,114 @@ class AriaDlAgentTests(unittest.TestCase):
         self.assertIn("net", tools)
 
 
+    def test_privacy_cleanup_keeps_only_downloads(self):
+        mod = load_module(self.home)
+        dl = os.path.join(self.home, "dl")
+        os.makedirs(dl)
+        out = os.path.join(dl, "f.bin")
+        for path in (out, out + ".aria2", os.path.join(dl, "ab" * 20 + ".torrent"), os.path.join(dl, "other.bin")):
+            with open(path, "w") as fh:
+                fh.write("x")
+        src = "magnet:?xt=urn:btih:" + "AB" * 20 + "&dn=f.bin&tr=http://t/announce?passkey=SECRET"
+        job = self.make_job(mod, "dddd0001", kind="magnet", source=src, dir=dl, state="complete",
+                            name="f.bin", rpc_secret="RPCSECRET", completed_ts=time.time() - 5,
+                            aria2_options=["--bt-tracker=x"])
+        with open(os.path.join(mod.jdir(job["id"]), "aria2.log"), "w") as fh:
+            fh.write("==== start x ====\nDownload complete: %s\n" % out)
+        with open(os.path.join(mod.jdir(job["id"]), "dht.dat"), "w") as fh:
+            fh.write("nodes")
+        self.assertEqual(mod.privacy_sweep(), ["dddd0001"])
+        self.assertEqual(os.listdir(mod.jdir("dddd0001")), ["job.json"])
+        with open(os.path.join(mod.jdir("dddd0001"), "job.json")) as fh:
+            raw = fh.read()
+        for secret in ("SECRET", "RPCSECRET", "btih", "f.bin\"", "bt-tracker"):
+            self.assertNotIn(secret, raw.replace(out, ""))
+        stub = json.loads(raw)
+        self.assertTrue(stub["purged"])
+        self.assertEqual(stub["output_paths"], [out])
+        self.assertTrue(os.path.isfile(out))
+        self.assertTrue(os.path.isfile(os.path.join(dl, "other.bin")))
+        self.assertFalse(os.path.exists(out + ".aria2"))
+        self.assertFalse(os.path.exists(os.path.join(dl, "ab" * 20 + ".torrent")))
+        view = mod.view(mod.load("dddd0001"))
+        self.assertEqual((view["state"], view["output_paths"], view["purged"]), ("complete", [out], True))
+
+    def test_privacy_cleanup_delay_and_off(self):
+        mod = load_module(self.home)
+        t = time.time()
+        self.make_job(mod, "eeee0001", state="complete", completed_ts=t)
+        mod.save_config({"privacy_cleanup": "1d"})
+        self.assertEqual(mod.privacy_sweep(now_ts=t + 3600), [])
+        self.assertIn("source", mod.load("eeee0001"))
+        self.assertEqual(mod.privacy_sweep(now_ts=t + 86401), ["eeee0001"])
+        self.make_job(mod, "eeee0002", state="complete", completed_ts=t)
+        mod.save_config({"privacy_cleanup": "off"})
+        self.assertEqual(mod.privacy_sweep(now_ts=t + 10 ** 7), [])
+        self.assertIn("source", mod.load("eeee0002"))
+
+    def test_purge_never_touches_active_jobs(self):
+        _, body = self.add("https://example.com/active.bin?token=abc")
+        jid = body["id"]
+        proc = self.run_cli(["purge", jid, "--json"])
+        self.assertEqual(proc.returncode, 1)
+        res = self.parse(proc)
+        self.assertEqual(res["skipped"][0]["state"], "queued")
+        self.parse(self.run_cli(["pause", jid, "--json"]))
+        res = self.parse(self.run_cli(["purge", "--all", "--json"]))
+        self.assertEqual((res["purged"], res["forgotten"]), ([], []))
+        status = self.parse(self.run_cli(["status", jid, "--json"]))
+        self.assertEqual(status["state"], "paused")
+        self.assertIn("token=abc", status["source"])
+        mod = load_module(self.home)
+        self.make_job(mod, "ffff0001", state="failed", last_error="network")
+        res = self.parse(self.run_cli(["purge", "ffff0001", "--json"]))
+        self.assertEqual(res["forgotten"], ["ffff0001"])
+        self.assertFalse(os.path.exists(mod.jdir("ffff0001")))
+        self.assertTrue(os.path.exists(mod.jdir(jid)))
+
+    def test_log_filter_redacts_tokens(self):
+        path = os.path.join(self.home, "f.log")
+        data = "[generic] Extracting URL: https://cdn.example/v.mp4?sig=S1G&token=T0K&x=1\nCookie: SID=zzz\nplain line\n"
+        proc = subprocess.run([sys.executable, SCRIPT, "__logfilter", path], input=data, text=True,
+                              capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, 0)
+        with open(path) as fh:
+            text = fh.read()
+        for secret in ("S1G", "T0K", "zzz"):
+            self.assertNotIn(secret, text)
+        self.assertIn("x=1", text)
+        self.assertIn("plain line", text)
+
+
+    def test_idle_aria2_rpc_is_shut_down_after_bt_completion(self):
+        import http.server, threading
+        calls = []
+        class Fake(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                calls.append(req["method"])
+                result = {"aria2.tellActive": [], "aria2.tellWaiting": [],
+                          "aria2.tellStopped": [{"gid": "1", "status": "complete", "followedBy": ["2"], "files": [{"path": "[METADATA]x"}]},
+                                                {"gid": "2", "status": "complete", "files": [{"path": "/dl/t.bin"}]}],
+                          "aria2.shutdown": "OK"}[req["method"]]
+                body = json.dumps({"id": req["id"], "result": result}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            mod = load_module(self.home)
+            job = self.make_job(mod, "abab0001", kind="magnet", source="magnet:?xt=urn:btih:" + "c" * 40, state="running",
+                                engine="aria2", rpc_port=srv.server_address[1], rpc_secret="s")
+            self.assertTrue(mod.maybe_finish_bt_rpc(job))
+            self.assertIn("aria2.shutdown", calls)
+            self.assertEqual(mod.load("abab0001")["output_paths"], ["/dl/t.bin"])
+            calls.clear()
+            busy = dict(job, state="running")
+            self.assertFalse(mod.maybe_finish_bt_rpc(dict(busy, rpc_port=None)))
+        finally:
+            srv.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

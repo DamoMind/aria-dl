@@ -15,6 +15,8 @@ Usage:
   aria-dl log ID [-n N] [--json]
   aria-dl tick                                   (LaunchAgent safety net, on job exit, and at the next retry)
   aria-dl net [--check] [--json]                 (network watch and auto-resume state)
+  aria-dl purge ID [ID ...] | --all [--forget] [--dry-run] [--json]
+                                                 (privacy cleanup of finished jobs only)
   aria-dl cookies import FILE [--site SITE] [--json]
   aria-dl cookies refresh [--browser auto|chrome|brave|edge|firefox|safari|vivaldi[:PROFILE]] [--json]
   aria-dl cookies status [--json]
@@ -52,6 +54,14 @@ Auto-resume  : each tick (LaunchAgent every 60s) does a small TCP probe while jo
                Jobs you paused are never touched. Per-job backoff 1m,2m,4m.. (max 1h),
                at most 12 per day. config set auto_resume off disables it.
                Log: ~/.local/share/aria-dl/autoresume.log
+Privacy      : privacy_cleanup (default immediate) wipes a completed job's log, control files,
+               source URL/magnet and settings; only a stub with the output paths stays.
+               Values: immediate | 6h | 1d | 7d | off. purge does it by hand for complete or
+               failed jobs and never touches running, queued, paused, or retrying ones.
+               Logs of active jobs are written through a filter that hides token/signature
+               query values and cookie headers. BT listeners belong to the aria2c/rqbit
+               process and close when it exits (complete, fail, pause, remove); rqbit runs
+               with --exit-on-finish, no HTTP API, no UPnP, and no DHT persistence.
 Bulk         : resume failed re-queues failed and retrying jobs. resume paused re-queues
                paused jobs. resume all is paused, failed, waiting, and retrying.
                remove failed / remove complete forget those job records only.
@@ -100,10 +110,10 @@ JSON never includes cookie values or proxy usernames/passwords. Proxy fields are
 完整使用说明见 README.md（源码目录，或 ~/.local/share/aria-dl/README.md），以及 https://github.com/DamoMind/aria-dl 。
 `aria-dl help` 打印文档位置；`aria-dl --help` 是命令一览。
 """
-import argparse, errno, fcntl, hashlib, json, os, random, re, signal, socket, subprocess, sys, tempfile, time, shutil, datetime
+import argparse, base64, errno, fcntl, glob, hashlib, json, os, random, re, signal, socket, subprocess, sys, tempfile, time, shutil, datetime
 from urllib.parse import urlparse
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 # Distinct, stable process statuses. Plain queries stay 0 when the id exists.
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -178,7 +188,8 @@ def is_hls_url(src):
     return bool(HLS_EXT.search(path) or HLS_EXT.search(src))
 
 CONFIG_KEYS = ("youtube_proxy", "proxy", "cookies_from_browser", "bt_metadata_timeout", "stall_timeout",
-               "auto_resume", "net_probe_hosts", "net_probe_interval", "auto_resume_gap", "auto_resume_max_per_day")
+               "auto_resume", "net_probe_hosts", "net_probe_interval", "auto_resume_gap", "auto_resume_max_per_day",
+               "privacy_cleanup")
 YTP = re.compile(r"\[download\]\s+([\d.]+)% of\s+~?\s*([\d.]+\w*B)(?: at\s+([\d.]+\w*B/s|Unknown B/s))?(?: ETA (\S+))?")
 COOKIES = os.path.join(BASE, "cookies", "youtube.txt")
 PROG = re.compile(r"\[#\w+ ([\d.]+\w*B)/([\d.]+\w*B)(?:\((\d+)%\))? CN:(\d+)(?: SD:(\d+))? DL:([\d.]+\w*B)(?: UL:[\d.]+\w*B(?:\([\d.]+\w*B\))?)?(?: ETA:(\S+?))?\]")
@@ -211,6 +222,33 @@ def redact(text):
     text = re.sub(r"(?i)(--rpc-secret=)\S+", r"\1[redacted]", text)
     text = re.sub(r"(?i)(rpc-secret[=:\s]+)\S+", r"\1[redacted]", text)
     return text
+
+SENSITIVE_QUERY = re.compile(
+    r"(?i)([?&;](?:token|access_token|refresh_token|id_token|auth|authorization|sig|signature|"
+    r"x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|"
+    r"key|api_key|apikey|secret|password|passwd|pass|pwd|session|sessionid|sid|policy|key-pair-id|"
+    r"hmac|jwt|ticket|code|lsig|access_key|accesskey|credential)=)[^&\s#\"'<>]+")
+
+def redact_log(text):
+    """redact() plus token/signature query values. Used for log files and log output."""
+    text = redact(text)
+    if text is None: return None
+    return SENSITIVE_QUERY.sub(r"\1[redacted]", text)
+
+def log_filter(path):
+    """stdin -> redacted lines appended to path. Ignores SIGINT/SIGTERM so the download tool can
+    finish writing (aria2 saves its control file on SIGINT); exits at EOF."""
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try: signal.signal(sig, signal.SIG_IGN)
+        except Exception: pass
+    with open(path, "ab") as out:
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line: break
+            try: out.write(redact_log(line.decode("utf-8", "replace")).encode("utf-8"))
+            except OSError: pass
+            try: out.flush()
+            except OSError: pass
 
 def fail(code, error, message, hint=None):
     message = redact(message)
@@ -675,6 +713,7 @@ def mark_stopped(j, code):
     j["exit_code"] = code; j["pid"] = None; j["ended"] = now(); j["ended_ts"] = time.time()
     if code == 0:
         j["stop_cause"] = None
+        j["completed_ts"] = time.time()
         j["next_retry_ts"] = j["next_retry_at"] = None
         j["last_error"] = None
         j["state"] = "complete"
@@ -722,6 +761,140 @@ def mark_dependency(j, tool):
              last_error="dependency_missing", missing_tool=tool,
              next_retry_ts=None, next_retry_at=None)
     save(j)
+
+# ---- privacy cleanup (0.9.0) ----
+PRIVACY_DEFAULT = "immediate"
+CONTROL_SUFFIXES = (".aria2", ".part", ".ytdl", ".temp", ".part.aria2")
+PURGEABLE = ("complete", "failed")
+
+def parse_cleanup_delay(raw):
+    """Seconds to wait after completion, or None when cleanup is off."""
+    if raw is None: return 0
+    text = str(raw).strip().lower()
+    if text in ("", "immediate", "now", "0", "on", "yes", "true"): return 0
+    if text in OFF_WORDS or text in ("never",): return None
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([smhd]?)$", text)
+    if not m: return 0
+    n = float(m.group(1)); unit = m.group(2) or "d"
+    return int(n * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit])
+
+def privacy_delay():
+    raw = load_config().get("privacy_cleanup")
+    if raw is None: raw = os.environ.get("ARIA_DL_PRIVACY_CLEANUP", PRIVACY_DEFAULT)
+    return parse_cleanup_delay(raw)
+
+def btih_hex(src):
+    m = re.search(r"(?i)xt=urn:btih:([0-9a-z]+)", src or "")
+    if not m: return None
+    h = m.group(1)
+    if len(h) == 40 and re.match(r"^[0-9a-fA-F]+$", h): return h.lower()
+    if len(h) == 32:
+        try: return base64.b32decode(h.upper()).hex()
+        except Exception: return None
+    return None
+
+def job_control_files(j, paths):
+    """Tool leftovers that would reveal or resume this job, never the downloaded files."""
+    dest = os.path.expanduser(j.get("dir") or "")
+    found = []
+    for p in paths:
+        for suf in CONTROL_SUFFIXES:
+            if os.path.isfile(p + suf): found.append(p + suf)
+        found += [x for x in glob.glob(glob.escape(p) + ".part-Frag*") if os.path.isfile(x)]
+        found += [x for x in glob.glob(glob.escape(p) + ".f*.part") if os.path.isfile(x)]
+    h = btih_hex(j.get("source"))
+    if h and dest:
+        meta = os.path.join(dest, h + ".torrent")  # aria2 --bt-save-metadata
+        if os.path.isfile(meta): found.append(meta)
+    if j.get("kind") == "url" and dest and j.get("source"):
+        base = os.path.basename(urlparse(j["source"]).path)
+        if base and os.path.isfile(os.path.join(dest, base + ".aria2")):
+            found.append(os.path.join(dest, base + ".aria2"))
+    seen, uniq = set(), []
+    for x in found:
+        if x not in seen: seen.add(x); uniq.append(x)
+    return uniq
+
+def purge_job(j, forget=False, dry_run=False):
+    """Delete the job's log, state files, control files, and stored source. Complete jobs keep a
+    stub {id, kind, state, output_paths} unless forget; failed jobs are forgotten."""
+    if j.get("state") not in PURGEABLE: return None
+    for pid in job_aria2c_pids(j["id"]):  # nothing may keep a port or file open
+        if alive(pid): signal_pid(pid, signal.SIGKILL)
+    if j.get("purged"): paths = list(j.get("output_paths") or [])
+    else:
+        paths = output_paths(j["id"])
+        for x in j.get("output_paths") or []:
+            if x not in paths: paths.append(x)
+    control = job_control_files(j, paths)
+    keep_stub = j.get("state") == "complete" and not forget
+    if dry_run:
+        return {"id": j["id"], "state": j["state"], "control_files": len(control), "stub": keep_stub}
+    for x in control:
+        try: os.remove(x)
+        except OSError: pass
+    d = jdir(j["id"])
+    if not keep_stub:
+        shutil.rmtree(d, ignore_errors=True)
+        return {"id": j["id"], "state": j["state"], "control_files": len(control), "stub": False}
+    for name in os.listdir(d):
+        if name == "job.json": continue
+        full = os.path.join(d, name)
+        if os.path.isdir(full) and not os.path.islink(full): shutil.rmtree(full, ignore_errors=True)
+        else:
+            try: os.remove(full)
+            except OSError: pass
+    stub = {"id": j["id"], "kind": j.get("kind"), "state": "complete", "when": "now",
+            "name": "(purged)", "output_paths": paths, "purged": True, "purged_at": now(),
+            "completed_ts": j.get("completed_ts"), "pid": None}
+    save(stub)
+    return {"id": j["id"], "state": "complete", "control_files": len(control), "stub": True}
+
+def privacy_sweep(now_ts=None):
+    delay = privacy_delay()
+    if delay is None: return []
+    now_ts = now_ts or time.time()
+    done = []
+    for j in saved_jobs():
+        if j.get("state") != "complete" or j.get("purged"): continue
+        ts = j.get("completed_ts")
+        if type(ts) not in (int, float):
+            try: ts = os.path.getmtime(os.path.join(jdir(j["id"]), "job.json"))
+            except OSError: continue
+        if now_ts - ts >= delay:
+            r = purge_job(j)
+            if r: done.append(r["id"])
+    return done
+
+def cmd_purge(o):
+    if not o.all and not o.ids:
+        fail(EXIT_USAGE, "usage", "purge needs job ids or --all")
+    os.makedirs(BASE, exist_ok=True)
+    purged, forgotten, skipped = [], [], []
+    with open(LOCK, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if o.all:
+            targets = [j for j in all_jobs() if j.get("state") in PURGEABLE]
+        else:
+            targets = [find(i) for i in o.ids]
+        for j in targets:
+            if j.get("state") not in PURGEABLE:
+                skipped.append({"id": j["id"], "state": j.get("state"),
+                                "reason": "only complete or failed jobs can be purged"})
+                continue
+            if j.get("purged") and not o.forget:
+                skipped.append({"id": j["id"], "state": "complete", "reason": "already purged (add --forget to drop the stub)"})
+                continue
+            r = purge_job(j, forget=o.forget, dry_run=o.dry_run)
+            if r is None: continue
+            (purged if r["stub"] else forgotten).append(j["id"])
+    result = {"purged": purged, "forgotten": forgotten, "skipped": skipped, "dry_run": bool(o.dry_run)}
+    if OUT_JSON: emit(result)
+    else:
+        verb = "would purge" if o.dry_run else "purged"
+        print("%s %d (stub kept), forgot %d, skipped %d" % (verb, len(purged), len(forgotten), len(skipped)))
+        for s_ in skipped: print("  skipped %s (%s): %s" % (s_["id"], s_["state"], s_["reason"]))
+    if skipped and not o.all: sys.exit(EXIT_FAIL)
 
 # ---- network watch and auto-resume after recovery (0.8.0) ----
 # tick probes reachability with plain TCP connects (no proxy, no HTTP). On a down -> up
@@ -1208,6 +1381,42 @@ def rpc_tell_active(port, secret, timeout=1.5):
     except Exception:
         return None
 
+def aria2_rpc(port, secret, method, params=(), timeout=2.0):
+    """Localhost aria2 RPC with no proxy handler. Secret never logged or returned."""
+    import urllib.request
+    body = {"jsonrpc": "2.0", "id": "ad", "method": method, "params": ["token:%s" % secret] + list(params)}
+    req = urllib.request.Request("http://127.0.0.1:%d/jsonrpc" % int(port), data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode()).get("result")
+
+def maybe_finish_bt_rpc(j):
+    """aria2 started with --enable-rpc keeps running (and listening) after the download is done.
+    When nothing is active or waiting any more, record the output paths and shut it down so the
+    BT/DHT/RPC ports close and the job reaches complete or failed."""
+    if j.get("state") != "running" or not is_bt_job(j) or (j.get("engine") or "aria2") != "aria2":
+        return False
+    port, secret = j.get("rpc_port"), j.get("rpc_secret")
+    if not port or not secret: return False
+    try:
+        if aria2_rpc(port, secret, "aria2.tellActive", [["gid"]]): return False
+        if aria2_rpc(port, secret, "aria2.tellWaiting", [0, 10, ["gid"]]): return False
+        stopped = aria2_rpc(port, secret, "aria2.tellStopped", [0, 20, ["gid", "status", "followedBy", "files"]]) or []
+    except Exception:
+        return False
+    if not stopped: return False
+    paths = []
+    for item in stopped:
+        if item.get("followedBy"): continue  # magnet metadata phase
+        for f in item.get("files") or []:
+            pth = f.get("path") or ""
+            if pth and not pth.startswith("[METADATA]") and pth not in paths: paths.append(pth)
+    if paths: j["output_paths"] = paths; save(j)
+    try: aria2_rpc(port, secret, "aria2.shutdown")
+    except Exception: pass
+    return True
+
 def bytes_human(n):
     try:
         n = int(n)
@@ -1259,6 +1468,8 @@ def proc_etime(pid):
     except Exception:
         return None
 
+ENGINE_SWEEP = False  # set while sweeping one job's engines so rqbit is included
+
 def list_aria2c_procs():
     rows = []
     try:
@@ -1272,7 +1483,8 @@ def list_aria2c_procs():
             continue
         base = cmd.split()[0] if cmd.split() else ""
         if not (cmd.lstrip().startswith("aria2c") or base.endswith("aria2c")):
-            continue
+            if not (ENGINE_SWEEP and (cmd.lstrip().startswith("rqbit") or base.endswith("/rqbit"))):
+                continue
         pid = int(pid_s)
         cwd = ""
         try:
@@ -1591,7 +1803,7 @@ def selftest():
         check(job_proxy({"kind": "gallery", "source": "https://www.instagram.com/p/abc/", "proxy": "http://127.0.0.1:2081"}) is None, "gallery must not use the YouTube 2081 proxy")
         check(job_proxy({"kind": "hls", "source": "https://example.com/a.m3u8", "proxy": "http://127.0.0.1:2081"}) is None, "HLS must not use the YouTube 2081 proxy")
         rq = build_rqbit_args({"id": "x", "kind": "magnet", "source": "magnet:?xt=urn:btih:abc", "dir": "/tmp"})
-        check(rq[:4] == ["rqbit", "download", "--overwrite", "-o"], "rqbit argv prefix")
+        check(rq[0] == "rqbit" and rq[rq.index("download") + 1:rq.index("download") + 2] == ["--exit-on-finish"] and "-o" in rq, "rqbit argv prefix")
         check(not any("proxy" in a.lower() or "socks" in a.lower() for a in rq), "rqbit must not get a proxy flag")
         delays = [retry_delay(1) for _ in range(12)]
         check(all(90 <= d <= 150 for d in delays), "retry jitter for first backoff should stay near 120s")
@@ -1666,6 +1878,15 @@ def selftest():
         check(auto_resume_block(dict(base_job, auto_resume=False), 1000.0) == "job_off", "per-job opt-out ignored")
         check(auto_resume_block(dict(base_job, auto_resume_hist=[990.0]), 1000.0) in ("backoff", "off"), "per-job backoff missing")
         check(is_aria2_engine_job({"kind": "url"}) and not is_aria2_engine_job({"kind": "media"}), "aria2 exit codes only for aria2 jobs")
+        # privacy cleanup / BT port hygiene (pure checks)
+        check(parse_cleanup_delay("immediate") == 0 and parse_cleanup_delay("off") is None, "privacy_cleanup immediate/off")
+        check(parse_cleanup_delay("1d") == 86400 and parse_cleanup_delay("6h") == 21600 and parse_cleanup_delay("2") == 172800, "privacy_cleanup durations")
+        red = redact_log("GET https://h/x.mp4?expire=1&sig=ABCDEF&token=T0K3N&id=7 Cookie: zzz")
+        check("ABCDEF" not in red and "T0K3N" not in red and "zzz" not in red and "id=7" in red, "log redaction of token/sig/cookie")
+        rq = build_rqbit_args({"id": "x", "dir": tmp, "source": "magnet:?xt=urn:btih:" + "0" * 40, "kind": "magnet"})
+        check("--exit-on-finish" in rq and "--disable-http-api" in rq and "--disable-upnp-port-forward" in rq, "rqbit must exit on finish without API/UPnP")
+        check("--upnp-port-forward" not in rq and not any("socks" in a for a in rq), "rqbit must not map ports or use a proxy")
+        check(btih_hex("magnet:?xt=urn:btih:" + "AB" * 20) == "ab" * 20, "btih parse")
     finally:
         globals()["BASE"], globals()["JOBS"], globals()["LOCK"], globals()["COOKIES"], globals()["WAKE"] = saved
         shutil.rmtree(tmp2, ignore_errors=True)
@@ -2119,7 +2340,10 @@ def build_gallery_args(j):
 def build_rqbit_args(j):
     dest = os.path.expanduser(j["dir"])
     # Apache-2.0 rqbit CLI. Never pass --socks-url / any proxy.
-    args = ["rqbit", "download", "--overwrite", "-o", dest]
+    # Ports only while the job runs: exit when finished (no seeding listener), no HTTP API,
+    # no UPnP mapping, no DHT state file left behind.
+    args = ["rqbit", "--disable-upnp-port-forward", "--disable-dht-persistence",
+            "download", "--exit-on-finish", "--disable-http-api", "--overwrite", "-o", dest]
     src = j.get("local_torrent") or j.get("source")
     args.append(src)
     j["proxy_used"] = None
@@ -2441,7 +2665,12 @@ def launch(j, d, args):
     log = open(os.path.join(d, "aria2.log"), "a")
     log.write(f"\n==== start {now()} ====\n"); log.flush()
     me = os.path.realpath(__file__)
-    script = 'd="$1"; me="$2"; shift 2; cd "$d"; "$@"; rc=$?; echo $rc > exitcode.tmp && mv exitcode.tmp exitcode; "$me" tick >/dev/null 2>&1 || true; exit $rc'
+    # Tool output goes through `aria-dl __logfilter` (token/cookie redaction). The exit code is
+    # staged in rc.tmp and published as exitcode only after the filter has flushed the log.
+    script = ('d="$1"; me="$2"; shift 2; cd "$d"; rm -f rc.tmp; '
+              '( "$@" 2>&1; echo $? > rc.tmp ) | "$me" __logfilter "$d/aria2.log"; '
+              'rc=$(cat rc.tmp 2>/dev/null || echo 1); mv rc.tmp exitcode 2>/dev/null || echo $rc > exitcode; '
+              '"$me" tick >/dev/null 2>&1 || true; exit $rc')
     try:
         p = subprocess.Popen(["/bin/sh", "-c", script, "sh", d, me] + args, stdout=log, stderr=log,
                              stdin=subprocess.DEVNULL, start_new_session=True, env=child_env())
@@ -2465,12 +2694,17 @@ def signal_pid(pid, sig):
             pass
 
 def job_aria2c_pids(job_id):
+    """aria2c and rqbit processes whose cwd is this job dir (rqbit only matters for the sweep)."""
+    global ENGINE_SWEEP
     job_dir = os.path.abspath(jdir(job_id))
     found, seen = [], set()
+    ENGINE_SWEEP = True
     try:
         procs = list_aria2c_procs()
     except Exception:
         procs = []
+    finally:
+        ENGINE_SWEEP = False
     for proc in procs:
         pid = proc.get("pid")
         if not pid or pid in seen:
@@ -2548,7 +2782,8 @@ def view(j):
     v.update(prog)
     v["progress"] = dict(prog)
     v["bytes"] = {"done": prog.get("done_bytes"), "total": prog.get("total_bytes")}
-    v["output_paths"] = output_paths(j["id"])
+    v["output_paths"] = list(j.get("output_paths") or []) if j.get("purged") else output_paths(j["id"])
+    v["purged"] = bool(j.get("purged"))
     v["hint"] = job_hint(v)
     return v
 def job_hint(v):
@@ -2613,6 +2848,8 @@ def tick():
         jobs = all_jobs()
         for j in jobs:
             if j.get("state") == "running":
+                try: maybe_finish_bt_rpc(j)
+                except Exception: pass
                 maybe_rqbit_fallback(j)
                 maybe_mark_stalled(j)
         jobs = all_jobs()
@@ -2643,6 +2880,10 @@ def tick():
             j["next_retry_ts"] = j["next_retry_at"] = None
             start(j)
             running[pool] += 1
+        try:
+            privacy_sweep()
+        except Exception as e:
+            print("aria-dl: privacy cleanup error: %s" % redact(str(e)), file=sys.stderr)
 
 def format_job_line(v, hints=False):
     if v.get("percent") is not None:
@@ -2859,6 +3100,11 @@ def build_parser():
     rsu.add_argument("site"); rsu.add_argument("key", nargs="?")
     sp.add_parser("selftest", parents=[common], help="dry-run checks for BT defaults, routing, cookies, rules, and ps")
     sp.add_parser("tick", parents=[common], help="start queued jobs (used by the scheduler)")
+    pg = sp.add_parser("purge", parents=[common], help="privacy cleanup of complete/failed jobs (never active ones)")
+    pg.add_argument("ids", nargs="*", help="job ids")
+    pg.add_argument("--all", action="store_true", help="every complete or failed job")
+    pg.add_argument("--forget", action="store_true", help="also delete the stub record (output paths) of complete jobs")
+    pg.add_argument("--dry-run", action="store_true", help="show what would be purged")
     nt = sp.add_parser("net", parents=[common], help="network watch and auto-resume state")
     nt.add_argument("--check", action="store_true", help="probe now and report reachability (does not change jobs)")
     sp.add_parser("help", parents=[common], help="show where the usage guide (README) lives")
@@ -2931,6 +3177,10 @@ def tool_list():
                "wait": _bool("Block until complete or failed."),
                "timeout": {"type": "number", "minimum": 0, "description": "Seconds to wait. 0 checks once. Omit to wait without a limit."}},
               ["ids"], ["status"], ["ids"], {"wait": "--wait", "timeout": "--timeout"}),
+        _tool("purge", "Privacy cleanup: delete logs, control files, and the stored URL/magnet of complete or failed jobs, keeping downloaded files. Never touches running, queued, paused, waiting, or retrying jobs.",
+              {"ids": _strs("Job ids. Omit with all."), "all": _bool("Every complete or failed job."),
+               "forget": _bool("Also delete the stub with output paths."), "dry_run": _bool("Only report.")},
+              [], ["purge"], ["ids"], {"all": "--all", "forget": "--forget", "dry_run": "--dry-run"}),
         _tool("net", "Network watch and auto-resume state: up/down, last outage, and which jobs restart on recovery. check probes now without changing jobs.",
               {"check": _bool("Probe now.")}, [], ["net"], None, {"check": "--check"}),
         _tool("pause", "Pause running, queued, waiting, or retrying jobs. Pass all to pause every one of those.",
@@ -3047,6 +3297,7 @@ def schema_document():
             "cookies_status": "{path, exists, mtime, age_seconds, cookie_count, login, earliest_expiry, hint}. No cookie names or values.",
             "cookies_refresh": "{ok, browser, cookie_count, login, path} or {ok:false, error, hint?}.",
             "version": "{name, version, python, dependencies:{aria2c, yt-dlp, ffmpeg}}.",
+            "purge": "{purged:[id], forgotten:[id], skipped:[{id, state, reason}], dry_run}. Exit 1 if a named id was skipped.",
             "net": "{enabled, state (up|down|unknown), since, checked, last_down, recoveries, pending, last_resumed[], probe_targets[], probe_interval, armed[], held[], log}; --check adds reachable_now.",
             "error": "{ok:false, error, message, hint?}. error is usage, not_found, or cancelled.",
         },
@@ -3109,7 +3360,10 @@ def version_info():
 
 def main(argv=None):
     global OUT_JSON
-    argv = preprocess(list(sys.argv if argv is None else argv))
+    raw = list(sys.argv if argv is None else argv)
+    if len(raw) == 3 and raw[1] == "__logfilter":
+        log_filter(raw[2]); return
+    argv = preprocess(raw)
     ap = build_parser()
     o = ap.parse_args(argv[1:])
     OUT_JSON = bool(getattr(o, "json", False) or GLOBAL_JSON or env_on("ARIA_DL_JSON"))
@@ -3467,7 +3721,7 @@ def dispatch(o):
             with open(path, encoding="utf-8", errors="replace") as f: lines = f.read().splitlines()
         except OSError:
             lines = []
-        lines = [redact(x) for x in lines[-max(0, o.n):]]
+        lines = [redact_log(x) for x in lines[-max(0, o.n):]]
         if OUT_JSON: emit({"id": j["id"], "lines": lines})
         else:
             for line in lines: print(line)
@@ -3512,6 +3766,8 @@ def dispatch(o):
     elif o.cmd == "tools":
         emit(tools_document())
     elif o.cmd == "tick": tick()
+    elif o.cmd == "purge":
+        cmd_purge(o)
     elif o.cmd == "net":
         info = net_info(check=o.check)
         if OUT_JSON: emit(info)

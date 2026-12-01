@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0 — 2026-12-01
+
+- 新增**下载完成后的隐私清理**：`privacy_cleanup`（默认 `immediate`，可设 `6h` / `1d` / `7d` / `off`）。完成的任务会删除日志、DHT 文件、`.aria2` 控制文件、aria2 保存的 `<infohash>.torrent`、yt-dlp 残留，以及记录里的 URL / 磁力 / tracker / 请求头 / RPC 密钥；只保留下载的文件和一个带 `output_paths` 的存根。
+- 新增 `aria-dl purge ID… | --all [--forget] [--dry-run]`：只处理已完成 / 已失败的任务，绝不碰运行中、排队、等待、暂停、重试中的任务。
+- 进行中任务的日志经过过滤器写入：URL 中 token、sig/signature、key、auth、X-Amz-* 等参数值和 Cookie / Authorization 头会被隐去；`aria-dl log` 输出也会过滤。
+- 修复：开了本机 RPC 的 aria2 BT 任务下完后不会退出（任务一直显示 running、端口一直开着）。现在 `tick` 发现 RPC 中已无进行中/等待的下载时，记录文件路径并通过 RPC 让 aria2 正常退出。
+- rqbit 改为 `--exit-on-finish`（下完退出、不做种，此前会一直开着端口做种）、`--disable-http-api`、`--disable-upnp-port-forward`、`--disable-dht-persistence`。暂停 / 删除时的残留进程清理也覆盖 rqbit。BT 仍然绝不走代理。
+
 ## 0.8.0 — 2026-12-01
 
 - 新增**断网恢复后自动续传**：`tick` 在有活动任务时用直连 TCP 探测网络（不走代理，默认最多每 30 秒一次），发现“断开 → 恢复”后，立即重新排队因网络原因停下的 `retrying` / `failed` 任务。

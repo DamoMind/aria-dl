@@ -90,6 +90,13 @@ python3 examples/mcp_server.py
 - `aria-dl net --json` returns `{enabled, state, since, checked, last_down, recoveries, pending, last_resumed, probe_targets, probe_interval, armed, held, log}`. `--check` adds `reachable_now` and changes nothing.
 - Job objects and `ps` rows include `stop_cause` and `auto_resume` (`armed`, `backoff`, `daily_cap`, `off`, or null). Job objects also include `paused_by`. The log is `autoresume.log` in `ARIA_DL_HOME`.
 
+## Privacy cleanup and BT ports
+
+- `privacy_cleanup` (config key, or `ARIA_DL_PRIVACY_CLEANUP` when unset): `immediate` (default), a duration such as `30m`, `6h`, `1d` (a bare number is days), or `off`. After a job completes and the delay passes, `tick` deletes its log, job-dir files, `.aria2` / `.part` / `.ytdl` leftovers, aria2's `<infohash>.torrent`, and the stored source, name, trackers, headers, and RPC secret. Downloaded files stay. The record becomes a stub `{id, kind, state: "complete", output_paths, purged: true, purged_at}`, so `status --wait` still reports where the files are. Job objects carry `purged`.
+- `aria-dl purge ID… | --all [--forget] [--dry-run] --json` returns `{purged, forgotten, skipped, dry_run}`. Only `complete` and `failed` jobs are eligible. Failed jobs and `--forget` delete the record entirely. A named id in any other state is listed in `skipped` and the exit code is 1.
+- Tool output for active jobs is written through `aria-dl __logfilter`, which hides token, signature, key, and auth query values and Cookie or Authorization headers. `log` output is filtered again.
+- BT listeners belong to the aria2c or rqbit process and close when it exits. aria2c uses `--seed-time=0` and has no UPnP. Because aria2 with RPC enabled does not exit by itself, `tick` calls `aria2.shutdown` over the localhost RPC once nothing is active or waiting, after saving the output paths. rqbit runs with `--exit-on-finish --disable-http-api --disable-upnp-port-forward --disable-dht-persistence`. `pause` and `remove` send SIGINT, then SIGKILL after 30 s, and sweep any aria2c or rqbit whose cwd is the job dir.
+
 ## State
 
 `queued`, `running`, `waiting` (night window), `retrying`, `paused`, `complete`, `failed`.
