@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.0 — 2026-12-01
+
+- 新增**同一文件的备用来源**：原来源直接失败（非断网）、任务停滞或平均速度低于 `fallback_min_speed`（默认 10K/s）、BT 种子数太少（`fallback_min_seeds`，默认 1）或磁力拿不到 metadata 超过 `fallback_after` 秒（默认 300）后，自动加上 / 换成用户提供的同一文件的其他来源，在同一目录同一文件名下续传。不做任何种子站搜索或按标题/清晰度匹配。
+- `add` 新增可重复的 `--mirror URL`、`--alt FILE|URL`（相同 infohash 的 `.torrent` / 磁力，或 metalink）和 `--sha256`；新增 `aria-dl sources ID [--mirror] [--alt] [--sha256] [--now]` 给已有任务追加来源或立即切换。
+- 接受前校验：HTTP 镜像大小必须一致（拿不到大小时需要 sha256，aria2 下载完校验）；种子 / 磁力 infohash 必须一致，并合并其 tracker；镜像作为 BT web seed（BEP 19）只用于大小一致的单文件种子。种子自带的 web seed 照常使用。校验请求直连，BT 绝不走代理。
+- `ps` / `status` 显示 `fallback`（`armed` / `active` / `exhausted` / `off`）；`config set fallback off` 可关闭。切换与拒绝的详情写在任务日志，`fallback.log` 只记 id 和数量。
+- 隐私清理会删除镜像地址、备用种子文件和切换记录；断网自动续传沿用切换后的来源；手动暂停的任务不会被切换。
+
 ## 0.9.0 — 2026-12-01
 
 - 新增**下载完成后的隐私清理**：`privacy_cleanup`（默认 `immediate`，可设 `6h` / `1d` / `7d` / `off`）。完成的任务会删除日志、DHT 文件、`.aria2` 控制文件、aria2 保存的 `<infohash>.torrent`、yt-dlp 残留，以及记录里的 URL / 磁力 / tracker / 请求头 / RPC 密钥；只保留下载的文件和一个带 `output_paths` 的存根。

@@ -165,6 +165,57 @@ aria-dl config set auto_resume_max_per_day 12
 
 注意：如果断网和恢复都发生在两次探测之间（不到半分钟），就不会触发“恢复”事件，任务照常按退避时间重试。aria2 下载 HTTP 直链时自身会无限重连，网络回来后通常自己就会继续，不需要这项功能介入。
 
+## 同一文件的备用来源（0.10.0）
+
+任务停滞，或 BT 种子数太少持续一段时间后，`aria-dl` 会自动给**同一个文件**加上 / 换成你事先提供的备用来源。它**只用你给的来源**：不会去种子站搜索，也不会按标题、清晰度去“找差不多的版本”。
+
+可用的备用来源：
+
+- `--mirror URL`（可重复）：同一个文件的其他 HTTP/HTTPS 下载地址。对 BT 单文件任务，镜像会作为 HTTP web seed（BEP 19）使用。
+- `--alt FILE|URL`（可重复）：同一个文件的 `.torrent` / 磁力链接（infohash 必须相同，其中的 tracker 会被合并进来），或者 `.metalink` / `.meta4`（其中的镜像地址、大小、sha-256 会被读取）。
+- `.torrent` 里自带的 web seed（`url-list`）由 aria2 自动使用。
+
+```bash
+# 添加时一起提供（只能一次加一个来源）
+aria-dl add https://a.example/file.iso --mirror https://b.example/pub/file.iso --sha256 <64位十六进制>
+aria-dl add 'magnet:?xt=urn:btih:…' --alt ~/Downloads/same.torrent --mirror https://c.example/file.iso
+
+# 给已有任务追加；--now 立刻切换（不等阈值，暂停中的任务不会被启动）
+aria-dl sources <ID> --mirror https://d.example/file.iso
+aria-dl sources <ID> --alt ~/Downloads/file.meta4 --now
+```
+
+**接受前一定先校验**，不符合的来源会被拒绝并记入日志：
+
+- HTTP 镜像：直连（不走代理）取文件大小，必须与原任务的大小一致（大小来自 aria2 的 `.aria2` 控制文件或原地址的响应头）。拿不到大小时，只有提供了 `--sha256`（或 metalink 里的 sha-256）才接受，此时 aria2 会在下载完后校验整个文件的 sha-256，不一致就算失败。
+- `.torrent` / 磁力：infohash 必须与原任务相同。
+- 镜像当作 BT 的 web seed：只用于单文件种子，且大小必须与种子里的长度一致；aria2 还会按种子的分块哈希逐块校验。只有磁力、还没拿到 metadata 时，镜像无法作为 web seed，会被拒绝。
+
+**触发条件**（任务正在运行时由 `tick` 检查）：
+
+- 原来源直接失败（例如 404、连接被拒），任务进入重试等待时——但因断网失败的交给“断网自动续传”处理；
+- 下载停滞或只是在“滴水”：`fallback_after` 秒（默认 300；aria2 每分钟才报告一次进度，所以至少按 120 秒算）内平均速度低于 `fallback_min_speed`（默认 10K/s）；
+- BT 种子数持续低于 `fallback_min_seeds`（默认 1，即 0 个种子）超过 `fallback_after` 秒；
+- 磁力链接超过 `fallback_after` 秒还没拿到 metadata；
+- 或者执行了 `aria-dl sources ID --now`。
+
+触发后，`aria-dl` 让当前进程正常保存进度退出，再用 aria2 在**同一目录、同一文件名**下续传：HTTP 任务以原地址 + 镜像多源下载；BT 任务改用相同 infohash 的种子文件，加上合并的 tracker 和 web seed。所有备用来源都校验不过时，状态显示 `exhausted`，任务照常按原来的重试规则继续；30 分钟后会重新校验一次，追加新来源后立即可以再试。
+
+```bash
+aria-dl config set fallback off          # 关闭（默认 on；也可用环境变量 ARIA_DL_FALLBACK=off）
+aria-dl config set fallback_after 300    # 停滞多少秒后切换
+aria-dl config set fallback_min_seeds 1  # 种子数低于此值算“太少”
+aria-dl config set fallback_min_speed 10K  # 平均低于此速度算停滞（也可写 512、1M）
+```
+
+`aria-dl ps` / `status` 会显示 `fallback:armed`（有备用来源、待命）、`active`（已切换）、`exhausted`（都不可用）或 `off`。每次切换和拒绝都会写日志：详细原因（含被拒的地址，敏感参数已隐去）写在该任务的日志里；`fallback.log` 只记任务 id 和数量，不含 URL。
+
+与其他功能的关系：
+
+- **BT 绝不走代理**；校验镜像大小的请求也是直连。YouTube 等 yt-dlp / gallery-dl 任务不支持备用来源。
+- **隐私清理**：任务完成后，镜像地址、备用种子文件、切换记录和 sha256 会跟其他记录一起删除，存根里不留。
+- **断网自动续传**：切换后的来源会保留在任务里，断网恢复后续传仍然使用它们；手动暂停的任务不会被切换或启动。
+
 ## 隐私：下载完自动清理、端口只在下载时打开
 
 **下载完成后自动清理**（`privacy_cleanup`，默认 `immediate`）：任务成功完成后，下一次 `tick`（就是任务退出时那次）会删除该任务的日志、DHT 文件、aria2 控制文件（`.aria2`）、aria2 保存的 `<infohash>.torrent`、yt-dlp 的 `.part` / `.ytdl` / 分片残留，以及任务记录里的磁力链接 / URL / tracker / 请求头 / RPC 密钥等。**下载好的文件本身不动**。任务记录只留一个小存根：`id`、`state: complete`、`output_paths`（下好的文件路径），这样 `aria-dl status ID --wait` 仍能告诉你文件在哪；不想留存根就用 `aria-dl purge ID --forget`。
@@ -234,6 +285,7 @@ aria-dl config get youtube_proxy
 aria-dl config set youtube_proxy http://127.0.0.1:2081
 aria-dl config set bt_metadata_timeout 600
 aria-dl config set stall_timeout 1200
+aria-dl config set fallback_after 300
 aria-dl config unset proxy
 ```
 

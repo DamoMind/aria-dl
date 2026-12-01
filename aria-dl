@@ -15,6 +15,8 @@ Usage:
   aria-dl log ID [-n N] [--json]
   aria-dl tick                                   (LaunchAgent safety net, on job exit, and at the next retry)
   aria-dl net [--check] [--json]                 (network watch and auto-resume state)
+  aria-dl sources ID [--mirror URL ...] [--alt TORRENT|MAGNET|METALINK ...] [--sha256 HEX] [--now] [--json]
+                                                 (same-file fallback sources for an existing job)
   aria-dl purge ID [ID ...] | --all [--forget] [--dry-run] [--json]
                                                  (privacy cleanup of finished jobs only)
   aria-dl cookies import FILE [--site SITE] [--json]
@@ -62,6 +64,15 @@ Privacy      : privacy_cleanup (default immediate) wipes a completed job's log, 
                query values and cookie headers. BT listeners belong to the aria2c/rqbit
                process and close when it exits (complete, fail, pause, remove); rqbit runs
                with --exit-on-finish, no HTTP API, no UPnP, and no DHT persistence.
+Fallback     : add --mirror URL (repeatable), --alt .torrent/magnet/.meta4 (repeatable), --sha256 HEX.
+               When the original fails outright (not a network outage), averages under
+               fallback_min_speed (default 10K/s) over max(fallback_after, 120) s, a BT job has fewer
+               than fallback_min_seeds seeds, or a magnet has no metadata for fallback_after seconds
+               (default 300), aria-dl restarts it with the sources that
+               pass verification: same size (HTTP HEAD, no proxy) and, for BT, the same infohash.
+               HTTP mirrors become extra aria2 URIs for the same output file (--checksum with
+               --sha256); single-file torrents use them as web seeds. Trackers of a verified
+               torrent/magnet are added. It never searches for sources. config fallback off.
 Bulk         : resume failed re-queues failed and retrying jobs. resume paused re-queues
                paused jobs. resume all is paused, failed, waiting, and retrying.
                remove failed / remove complete forget those job records only.
@@ -113,7 +124,7 @@ JSON never includes cookie values or proxy usernames/passwords. Proxy fields are
 import argparse, base64, errno, fcntl, glob, hashlib, json, os, random, re, signal, socket, subprocess, sys, tempfile, time, shutil, datetime
 from urllib.parse import urlparse
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 # Distinct, stable process statuses. Plain queries stay 0 when the id exists.
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -189,7 +200,7 @@ def is_hls_url(src):
 
 CONFIG_KEYS = ("youtube_proxy", "proxy", "cookies_from_browser", "bt_metadata_timeout", "stall_timeout",
                "auto_resume", "net_probe_hosts", "net_probe_interval", "auto_resume_gap", "auto_resume_max_per_day",
-               "privacy_cleanup")
+               "privacy_cleanup", "fallback", "fallback_after", "fallback_min_seeds", "fallback_min_speed")
 YTP = re.compile(r"\[download\]\s+([\d.]+)% of\s+~?\s*([\d.]+\w*B)(?: at\s+([\d.]+\w*B/s|Unknown B/s))?(?: ETA (\S+))?")
 COOKIES = os.path.join(BASE, "cookies", "youtube.txt")
 PROG = re.compile(r"\[#\w+ ([\d.]+\w*B)/([\d.]+\w*B)(?:\((\d+)%\))? CN:(\d+)(?: SD:(\d+))? DL:([\d.]+\w*B)(?: UL:[\d.]+\w*B(?:\([\d.]+\w*B\))?)?(?: ETA:(\S+?))?\]")
@@ -761,6 +772,366 @@ def mark_dependency(j, tool):
              last_error="dependency_missing", missing_tool=tool,
              next_retry_ts=None, next_retry_at=None)
     save(j)
+
+# ---- same-file source fallback (0.10.0) ----
+# Only sources the user supplies: mirror URLs, .torrent/magnet with the same infohash (plus their
+# trackers and BEP19 url-list web seeds), and metalink files. Verified by size and infohash; never
+# searches for sources, never matches by title. BT never uses a proxy; HEAD checks are direct.
+FALLBACK_AFTER_DEFAULT = 300
+FALLBACK_STALL_FLOOR = 120
+FALLBACK_RECHECK = 1800
+FALLBACK_MIN_SPEED_DEFAULT = 10240  # bytes/s
+FALLBACK_MIN_SEEDS_DEFAULT = 1
+
+def fallback_enabled():
+    raw = load_config().get("fallback")
+    if raw is None: raw = os.environ.get("ARIA_DL_FALLBACK")
+    return raw is None or str(raw).strip().lower() not in OFF_WORDS
+
+def fb_log(j, msg):
+    """Job log gets the detail (wiped by privacy cleanup); fallback.log gets id + counts only."""
+    try:
+        with open(os.path.join(jdir(j["id"]), "aria2.log"), "a", encoding="utf-8") as f:
+            f.write("[aria-dl fallback] %s %s\n" % (now(), redact_log(msg)))
+    except OSError:
+        pass
+
+def fb_summary(line):
+    try:
+        with open(os.path.join(BASE, "fallback.log"), "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (now(), line))
+    except OSError:
+        pass
+
+def bdecode(data, i=0):
+    c = data[i:i + 1]
+    if c == b"i":
+        e = data.index(b"e", i); return int(data[i + 1:e]), e + 1
+    if c == b"l":
+        i += 1; out = []
+        while data[i:i + 1] != b"e":
+            v, i = bdecode(data, i); out.append(v)
+        return out, i + 1
+    if c == b"d":
+        i += 1; out = {}
+        while data[i:i + 1] != b"e":
+            k, i = bdecode(data, i); v, i = bdecode(data, i); out[k] = v
+        return out, i + 1
+    colon = data.index(b":", i); n = int(data[i:colon])
+    return data[colon + 1:colon + 1 + n], colon + 1 + n
+
+def torrent_info(path):
+    """{infohash, length (single-file) or None, name, trackers, webseeds} or None."""
+    try:
+        with open(os.path.expanduser(path), "rb") as f: data = f.read()
+        top, _ = bdecode(data)
+        start = data.index(b"4:info") + 6
+        _, end = bdecode(data, start)
+        info = top[b"info"]
+    except Exception:
+        return None
+    trackers = []
+    if isinstance(top.get(b"announce"), bytes): trackers.append(top[b"announce"].decode("utf-8", "replace"))
+    for tier in top.get(b"announce-list") or []:
+        for t in tier if isinstance(tier, list) else []:
+            t = t.decode("utf-8", "replace")
+            if t not in trackers: trackers.append(t)
+    ws = top.get(b"url-list") or []
+    if isinstance(ws, bytes): ws = [ws]
+    return {"infohash": hashlib.sha1(data[start:end]).hexdigest(),
+            "length": info.get(b"length") if b"files" not in info else None,
+            "name": (info.get(b"name") or b"").decode("utf-8", "replace"),
+            "trackers": [t for t in trackers if re.match(r"^(udp|https?)://", t)],
+            "webseeds": [w.decode("utf-8", "replace") for w in ws if isinstance(w, bytes)]}
+
+def magnet_trackers(src):
+    from urllib.parse import parse_qs, urlsplit
+    try: q = parse_qs(urlsplit(src).query)
+    except Exception: return []
+    return [t for t in q.get("tr", []) if re.match(r"^(udp|https?)://", t)]
+
+def metalink_info(path):
+    """{urls, size, sha256} from a Metalink v3/v4 file (single file)."""
+    import xml.etree.ElementTree as ET
+    try: root = ET.parse(os.path.expanduser(path)).getroot()
+    except Exception: return None
+    urls, size, sha = [], None, None
+    for el in root.iter():
+        tag = el.tag.rsplit("}", 1)[-1]
+        text = (el.text or "").strip()
+        if tag == "url" and re.match(r"^https?://", text) and text not in urls: urls.append(text)
+        elif tag == "size" and text.isdigit(): size = int(text)
+        elif tag == "hash" and (el.get("type") or "").lower() in ("sha-256", "sha256") and re.match(r"^[0-9a-fA-F]{64}$", text):
+            sha = text.lower()
+    return {"urls": urls, "size": size, "sha256": sha}
+
+def remote_size(url, timeout=10):
+    """Content length via HEAD, or a 1-byte ranged GET. Direct connection, never a proxy."""
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for method in ("HEAD", "GET"):
+        req = urllib.request.Request(url, method=method)
+        if method == "GET": req.add_header("Range", "bytes=0-0")
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                cr = resp.headers.get("Content-Range") or ""
+                m = re.search(r"/(\d+)\s*$", cr)
+                if m: return int(m.group(1))
+                if method == "HEAD" and resp.headers.get("Content-Length"):
+                    return int(resp.headers["Content-Length"])
+        except Exception:
+            continue
+    return None
+
+def aria2_control_total(path):
+    """Total length recorded in an aria2 .aria2 control file (format version 0 or 1)."""
+    try:
+        with open(path, "rb") as f: b = f.read(64)
+        order = "big" if int.from_bytes(b[0:2], "big") == 1 else sys.byteorder
+        ihl = int.from_bytes(b[6:10], order); off = 10 + ihl
+        n = int.from_bytes(b[off + 4:off + 12], order)
+        return n if n > 0 else None
+    except Exception:
+        return None
+
+def url_out_name(j):
+    from urllib.parse import unquote
+    return unquote(os.path.basename(urlparse(j.get("source") or "").path)) or None
+
+def attach_sources(j, mirrors=None, alts=None, sha256=None):
+    kind = j.get("kind")
+    if (mirrors or alts or sha256) and kind not in ("url", "magnet", "torrent"):
+        raise ValueError("--mirror/--alt/--sha256 work for direct URLs, magnets, and torrents only")
+    cur = j.setdefault("mirrors", [])
+    for m in mirrors or []:
+        m = m.strip()
+        if not re.match(r"^https?://", m): raise ValueError("mirror must be an http(s) URL")
+        if m not in cur and m != j.get("source"): cur.append(m)
+    alt = j.setdefault("alt_sources", [])
+    for a in alts or []:
+        a = a.strip()
+        if a.startswith("magnet:"): val = a
+        elif os.path.isfile(os.path.expanduser(a)):
+            val = os.path.join(jdir(j["id"]), "alt-%d%s" % (len(alt) + 1, os.path.splitext(a)[1].lower() or ".torrent"))
+            os.makedirs(jdir(j["id"]), exist_ok=True); shutil.copy(os.path.expanduser(a), val)
+        else:
+            raise ValueError("--alt must be a magnet or an existing .torrent/.meta4/.metalink file")
+        if val not in alt: alt.append(val)
+    if sha256: j["sha256"] = sha256.lower()
+    if not j["mirrors"]: j.pop("mirrors")
+    if not j["alt_sources"]: j.pop("alt_sources")
+    return j
+
+def job_infohash(j):
+    h = btih_hex(j.get("source"))
+    if h: return h
+    info = torrent_info(j.get("local_torrent") or "") if j.get("local_torrent") else None
+    return info["infohash"] if info else None
+
+def verify_sources(j):
+    """Return the fallback record: accepted mirrors/torrent/trackers and rejected entries with reasons."""
+    acc = {"mirrors": [], "torrent": None, "trackers": [], "rejected": []}
+    mirrors = list(j.get("mirrors") or [])
+    sha = j.get("sha256")
+    expected = None
+    for a in j.get("alt_sources") or []:
+        low = a.lower()
+        if low.endswith((".meta4", ".metalink")):
+            ml = metalink_info(a)
+            if not ml: acc["rejected"].append({"source": "metalink", "why": "unreadable"}); continue
+            if ml["sha256"]:
+                if sha and sha != ml["sha256"]:
+                    acc["rejected"].append({"source": "metalink", "why": "sha256 differs from --sha256"}); continue
+                sha = sha or ml["sha256"]
+            if ml["size"]: expected = expected or ml["size"]
+            mirrors += [u for u in ml["urls"] if u not in mirrors and u != j.get("source")]
+    if j.get("kind") == "url":
+        dest = os.path.expanduser(j.get("dir") or "")
+        name = url_out_name(j)
+        if name: expected = expected or aria2_control_total(os.path.join(dest, name + ".aria2"))
+        expected = expected or remote_size(j["source"])
+        for m in mirrors:
+            size = remote_size(m)
+            if size is None: acc["rejected"].append({"source": m, "why": "unreachable"})
+            elif expected is not None and size != expected:
+                acc["rejected"].append({"source": m, "why": "size %d != %d" % (size, expected)})
+            elif expected is None and not sha:
+                acc["rejected"].append({"source": m, "why": "size of the original is unknown and no sha256 given"})
+            else: acc["mirrors"].append(m); expected = expected or size
+        acc["sha256"] = sha
+        acc["size"] = expected
+        return acc
+    want = job_infohash(j)
+    length = None
+    if j.get("local_torrent"):
+        info = torrent_info(j["local_torrent"]); length = info and info["length"]
+    for a in j.get("alt_sources") or []:
+        low = a.lower()
+        if low.endswith((".meta4", ".metalink")): continue
+        if a.startswith("magnet:"):
+            h = btih_hex(a)
+            if not want or h != want:
+                acc["rejected"].append({"source": "magnet", "why": "infohash differs"}); continue
+            acc["trackers"] += [t for t in magnet_trackers(a) if t not in acc["trackers"]]
+            continue
+        info = torrent_info(a)
+        if not info: acc["rejected"].append({"source": os.path.basename(a), "why": "not a torrent"}); continue
+        if not want or info["infohash"] != want:
+            acc["rejected"].append({"source": os.path.basename(a), "why": "infohash differs"}); continue
+        acc["torrent"] = acc["torrent"] or a
+        length = length or info["length"]
+        acc["trackers"] += [t for t in info["trackers"] if t not in acc["trackers"]]
+    if not acc["torrent"] and want and j.get("kind") == "magnet":
+        saved = os.path.join(os.path.expanduser(j.get("dir") or ""), want + ".torrent")  # aria2 --bt-save-metadata
+        info = torrent_info(saved) if os.path.isfile(saved) else None
+        if info and info["infohash"] == want:
+            acc["torrent"] = saved; length = length or info["length"]
+    for m in mirrors:
+        if length is None:
+            acc["rejected"].append({"source": m, "why": "web seed needs a single-file torrent with known length"}); continue
+        size = remote_size(m)
+        if size is None: acc["rejected"].append({"source": m, "why": "unreachable"})
+        elif size != length: acc["rejected"].append({"source": m, "why": "size %d != %d" % (size, length)})
+        else: acc["mirrors"].append(m)
+    if acc["mirrors"] and not acc["torrent"] and not j.get("local_torrent"):
+        for m in list(acc["mirrors"]):
+            acc["rejected"].append({"source": m, "why": "magnet without metadata; supply the .torrent to use web seeds"})
+        acc["mirrors"] = []
+    acc["size"] = length
+    return acc
+
+def fallback_inputs(j):
+    """Positional aria2 inputs: the source, plus verified mirrors (HTTP) or web seeds (-T torrent)."""
+    fb = j.get("fallback") or {}
+    active = bool(fb.get("active"))
+    if is_bt_job(j):
+        torrent = (fb.get("torrent") if active else None) or j.get("local_torrent")
+        if torrent:
+            out = ["-T", torrent]
+            if active: out += list(fb.get("mirrors") or [])
+            return out
+        return [j["source"]]
+    out = []
+    if active and fb.get("mirrors"):
+        name = url_out_name(j)
+        if name: out.append("--out=" + name)
+        if fb.get("sha256") and not j.get("sha256"): out.append("--checksum=sha-256=" + fb["sha256"])
+        out += [j["source"]] + list(fb["mirrors"])
+    else:
+        out.append(j["source"])
+    return out
+
+def fallback_state(j):
+    fb = j.get("fallback") or {}
+    has = bool(j.get("mirrors") or j.get("alt_sources"))
+    if fb.get("active"): return "active"
+    if fb.get("exhausted"): return "exhausted"
+    if not has or j.get("state") in ("complete",) or j.get("purged"): return None
+    return "armed" if fallback_enabled() else "off"
+
+def fallback_trigger(j, now_ts):
+    """Reason string when the job has waited long enough, else None."""
+    after = cfg_int("fallback_after", FALLBACK_AFTER_DEFAULT)
+    if j.get("fallback_now"): return "requested"
+    started = j.get("started_ts") if type(j.get("started_ts")) in (int, float) else None
+    if is_bt_job(j) and not j.get("local_torrent") and not has_bt_metadata(j):
+        return "no_metadata" if started and now_ts - started >= after else None
+    p = progress(j) or {}
+    seeds = p.get("seeds")
+    min_seeds = cfg_int("fallback_min_seeds", FALLBACK_MIN_SEEDS_DEFAULT)
+    if is_bt_job(j) and seeds is not None and seeds < min_seeds and str(p.get("percent")) != "100":
+        since = j.get("low_seeds_since")
+        if type(since) not in (int, float):
+            j["low_seeds_since"] = now_ts; save(j); since = now_ts
+        if now_ts - since >= after: return "low_seeds"
+    elif j.get("low_seeds_since") is not None:
+        j["low_seeds_since"] = None; save(j)
+    # Stalled = under fallback_min_speed on average over the window. aria2 prints progress once a
+    # minute, so the window is at least FALLBACK_STALL_FLOOR seconds.
+    window = max(after, FALLBACK_STALL_FLOOR)
+    done = parse_size(p.get("done")) or 0
+    mark = j.get("fb_mark")
+    if not (isinstance(mark, list) and len(mark) == 2) or done < mark[0]:
+        j["fb_mark"] = [done, now_ts]; save(j); return None
+    if now_ts - mark[1] < window: return None
+    if (done - mark[0]) / max(1.0, now_ts - mark[1]) < fallback_min_speed(): return "stalled"
+    j["fb_mark"] = [done, now_ts]; save(j)
+    return None
+
+def fallback_min_speed():
+    """Bytes/s from config fallback_min_speed: 10240, 10K, 10KiB, 1M (default 10 KiB/s)."""
+    raw = str(load_config().get("fallback_min_speed") or "").strip()
+    if not raw: return FALLBACK_MIN_SPEED_DEFAULT
+    if re.match(r"^[\d.]+\s*[KkMmGg]$", raw): raw += "iB"
+    n = parse_size(raw)
+    return n if n is not None else FALLBACK_MIN_SPEED_DEFAULT
+
+def maybe_source_fallback(j, now_ts=None):
+    """Restart a running job with verified same-file sources once its trigger fires."""
+    state = j.get("state")
+    if state not in ("running", "retrying") or not (j.get("mirrors") or j.get("alt_sources")): return False
+    fb = j.get("fallback") or {}
+    if fb.get("active") or not fallback_enabled(): return False
+    now_ts = now_ts or time.time()
+    after = cfg_int("fallback_after", FALLBACK_AFTER_DEFAULT)
+    if fb.get("exhausted"):  # sources failed verification; check them again later, not every tick
+        at = fb.get("at_ts")
+        if type(at) in (int, float) and now_ts - at < max(after, FALLBACK_RECHECK): return False
+    if state == "retrying":
+        # the original source failed outright; network outages are left to auto-resume
+        if j.get("stop_cause") == "network" and not j.get("fallback_now"): return False
+        reason = "requested" if j.get("fallback_now") else "failed"
+    else:
+        reason = fallback_trigger(j, now_ts)
+    if not reason: return False
+    acc = verify_sources(j)
+    rej = acc.pop("rejected")
+    for r in rej: fb_log(j, "rejected %s: %s" % (r["source"], r["why"]))
+    usable = bool(acc["mirrors"] or acc["torrent"] or acc["trackers"])
+    j["fallback_now"] = False
+    j["fallback"] = dict(acc, active=usable, exhausted=not usable, reason=reason, at=now(), at_ts=now_ts,
+                         rejected=len(rej))
+    if not usable:
+        fb_log(j, "no verified alternate source (%s); keeping the original" % reason)
+        fb_summary("fallback %s exhausted reason=%s rejected=%d" % (j["id"], reason, len(rej)))
+        save(j); return False
+    fb_log(j, "switching (%s): %d mirror(s)%s%s" % (reason, len(acc["mirrors"]),
+           ", same-infohash torrent" if acc["torrent"] else "", ", %d tracker(s)" % len(acc["trackers"]) if acc["trackers"] else ""))
+    fb_summary("fallback %s active reason=%s mirrors=%d torrent=%s trackers=%d rejected=%d" % (
+        j["id"], reason, len(acc["mirrors"]), "yes" if acc["torrent"] else "no", len(acc["trackers"]), len(rej)))
+    if is_bt_job(j): j["engine"] = "aria2"
+    if state == "retrying":
+        j.update(state="queued", stop_cause=None, next_retry_ts=None, next_retry_at=None)
+        save(j); return True
+    save(j)
+    stop(j, "queued")  # SIGINT keeps the .aria2 control file; the restart continues the same file
+    j.update(state="queued", stop_cause=None, pid=None)
+    save(j)
+    return True
+
+def cmd_sources(o):
+    os.makedirs(BASE, exist_ok=True)
+    with open(LOCK, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        j = find(o.id)
+        if j.get("state") == "complete" or j.get("purged"):
+            fail(EXIT_FAIL, "usage", "job %s is already complete" % j["id"])
+        try: attach_sources(j, o.mirror, o.alt, o.sha256)
+        except ValueError as e: fail(EXIT_USAGE, "usage", str(e))
+        fb = j.get("fallback") or {}
+        if fb.get("exhausted"): j["fallback"] = {}  # new sources: allow another attempt
+        if o.now:
+            j["fallback_now"] = True
+            if j.get("state") in ("retrying", "failed"):  # never a paused job
+                j["next_retry_ts"] = j["next_retry_at"] = None
+                j["state"] = "queued"
+        save(j)
+    v = view(j)
+    v["fallback_sources"] = {"mirrors": len(j.get("mirrors") or []), "alt": len(j.get("alt_sources") or []),
+                             "sha256": bool(j.get("sha256"))}
+    if OUT_JSON: emit(v)
+    else: print("%s  fallback:%s  mirrors:%d alt:%d%s" % (j["id"], v.get("fallback") or "-", v["fallback_sources"]["mirrors"],
+                                                          v["fallback_sources"]["alt"], " sha256" if j.get("sha256") else ""))
 
 # ---- privacy cleanup (0.9.0) ----
 PRIVACY_DEFAULT = "immediate"
@@ -1664,6 +2035,7 @@ def running_processes():
             r.setdefault("next_retry_at", by_id[jid].get("next_retry_at"))
             r.setdefault("last_error", by_id[jid].get("last_error"))
             r.setdefault("auto_resume", auto_resume_state(by_id[jid]))
+            r.setdefault("fallback", fallback_state(by_id[jid]))
     rows.sort(key=lambda r: (0 if not r.get("orphan") else 1, 0 if r.get("state") != "retrying" else 1, r.get("id") or ""))
     return rows
 
@@ -1701,6 +2073,8 @@ def format_ps_line(v):
         flag = " " + lab + flag
     if v.get("auto_resume"):
         flag += " auto-resume:%s" % v["auto_resume"]
+    if v.get("fallback"):
+        flag += " fallback:%s" % v["fallback"]
     return "%s  %s  %s  pid:%s  up:%s  %s  %s%s" % (
         v.get("id"),
         (v.get("run_state") or v.get("state") or "").ljust(12),
@@ -1887,6 +2261,15 @@ def selftest():
         check("--exit-on-finish" in rq and "--disable-http-api" in rq and "--disable-upnp-port-forward" in rq, "rqbit must exit on finish without API/UPnP")
         check("--upnp-port-forward" not in rq and not any("socks" in a for a in rq), "rqbit must not map ports or use a proxy")
         check(btih_hex("magnet:?xt=urn:btih:" + "AB" * 20) == "ab" * 20, "btih parse")
+        # same-file fallback (pure)
+        tj = {"id": "fb000000", "kind": "url", "source": "https://a.example/f.bin", "dir": tmp, "state": "running",
+              "fallback": {"active": True, "mirrors": ["https://b.example/copy.bin"]}}
+        fi = fallback_inputs(tj)
+        check(fi[0] == "--out=f.bin" and fi[1:] == ["https://a.example/f.bin", "https://b.example/copy.bin"], "mirror inputs share one output name")
+        bj = {"id": "fb000001", "kind": "torrent", "source": "/x.torrent", "local_torrent": "/x.torrent",
+              "fallback": {"active": True, "mirrors": ["http://w/f"], "torrent": None}}
+        check(fallback_inputs(bj) == ["-T", "/x.torrent", "http://w/f"], "web seeds go after -T")
+        check(bdecode(b"d1:ai1e1:bl1:cee")[0] == {b"a": 1, b"b": [b"c"]}, "bdecode")
     finally:
         globals()["BASE"], globals()["JOBS"], globals()["LOCK"], globals()["COOKIES"], globals()["WAKE"] = saved
         shutil.rmtree(tmp2, ignore_errors=True)
@@ -2642,6 +3025,9 @@ def start(j):
         if isinstance(extra, str): extra = [extra]
         extra = [str(x) for x in extra if str(x).strip()]
         built, trackers = apply_bt_defaults(j, d, persist=True)
+        fb = j.get("fallback") or {}
+        if fb.get("active"):
+            trackers = list(trackers or []) + [t for t in fb.get("trackers") or [] if t not in (trackers or [])]
         if trackers:
             args.append("--bt-tracker=" + ",".join(trackers))
         args += ["--enable-dht=true", "--enable-peer-exchange=true", "--bt-enable-lpd=true",
@@ -2657,8 +3043,9 @@ def start(j):
         save(j)
     else:
         args += ["-x8", "-s8", "-k1M", "--max-tries=0", "--retry-wait=30"]
+        if j.get("sha256"): args.append("--checksum=sha-256=" + j["sha256"])
     if j.get("limit"): args.append("--max-overall-download-limit=" + j["limit"])
-    args.append(j.get("local_torrent") or j["source"])
+    args += fallback_inputs(j)
     return launch(j, d, args)
 
 def launch(j, d, args):
@@ -2767,6 +3154,7 @@ def view(j):
     v["stop_cause"] = j.get("stop_cause")
     v["paused_by"] = j.get("paused_by")
     v["auto_resume"] = auto_resume_state(j)
+    v["fallback"] = fallback_state(j)
     v["cookies_from_browser"] = browser_for(j)
     raw_proxy = j.get("proxy_used") if "proxy_used" in j else resolved_proxy(j)
     v["proxy"] = proxy_hostport(raw_proxy) if raw_proxy else None
@@ -2847,9 +3235,17 @@ def tick():
             ar_log("net watch error: %s" % e)
         jobs = all_jobs()
         for j in jobs:
+            if j.get("state") == "retrying":
+                try: maybe_source_fallback(j)
+                except Exception as e:
+                    print("aria-dl: fallback error: %s" % redact(str(e)), file=sys.stderr)
             if j.get("state") == "running":
                 try: maybe_finish_bt_rpc(j)
                 except Exception: pass
+                try:
+                    if maybe_source_fallback(j): continue
+                except Exception as e:
+                    print("aria-dl: fallback error: %s" % redact(str(e)), file=sys.stderr)
                 maybe_rqbit_fallback(j)
                 maybe_mark_stalled(j)
         jobs = all_jobs()
@@ -2985,6 +3381,7 @@ def add_one(raw_src, o, label=None):
         elif o.proxy is not None: j["proxy"] = o.proxy.strip()
         if getattr(o, "referer", None): j["referer"] = o.referer
         if getattr(o, "header", None): j["headers"] = list(o.header)
+        attach_sources(j, getattr(o, "mirror", None), getattr(o, "alt", None), getattr(o, "sha256", None))
         j.update(when=o.when, dir=o.dir, limit=o.limit or j.get("limit"),
                  audio=o.audio or j.get("audio"), max_height=o.max_height or j.get("max_height"),
                  max_retries=o.retries, state="queued")
@@ -3008,6 +3405,7 @@ def add_one(raw_src, o, label=None):
          "state": "queued", "created": now(), "created_ts": time.time(), "pid": None}
     if k == "torrent":
         lt = os.path.join(jdir(i), "source.torrent"); shutil.copy(src, lt); j["local_torrent"] = lt
+    attach_sources(j, getattr(o, "mirror", None), getattr(o, "alt", None), getattr(o, "sha256", None))
     apply_rules_to_job(j, overwrite=False)
     save(j)
     return j["id"], "created"
@@ -3047,7 +3445,16 @@ def build_parser():
     a.add_argument("--no-proxy", action="store_true", help="do not use a proxy for this job")
     a.add_argument("--referer", help="Referer header for media/HLS jobs (yt-dlp)")
     a.add_argument("--header", action="append", dest="header", help="extra HTTP header for media/HLS (repeatable)")
+    a.add_argument("--mirror", action="append", help="URL of the same file on another server (repeatable); used as fallback")
+    a.add_argument("--alt", action="append", help=".torrent, magnet, or .meta4/.metalink of the same file (repeatable); used as fallback")
+    a.add_argument("--sha256", help="expected SHA-256 of the file (HTTP jobs); verified by aria2")
     sp.add_parser("list", parents=[common], help="list jobs")
+    so = sp.add_parser("sources", parents=[common], help="attach same-file fallback sources to a job")
+    so.add_argument("id")
+    so.add_argument("--mirror", action="append")
+    so.add_argument("--alt", action="append")
+    so.add_argument("--sha256")
+    so.add_argument("--now", action="store_true", help="try the fallback at the next tick instead of waiting")
     sp.add_parser("ps", parents=[common], help="show running jobs, including orphan aria2c processes")
     stt = sp.add_parser("status", parents=[common], help="show jobs (no IDs: same as ps); --wait blocks until complete or failed")
     stt.add_argument("ids", nargs="*")
@@ -3177,6 +3584,10 @@ def tool_list():
                "wait": _bool("Block until complete or failed."),
                "timeout": {"type": "number", "minimum": 0, "description": "Seconds to wait. 0 checks once. Omit to wait without a limit."}},
               ["ids"], ["status"], ["ids"], {"wait": "--wait", "timeout": "--timeout"}),
+        _tool("sources", "Attach same-file fallback sources to a job: mirror URLs, a .torrent/magnet with the same infohash, or a metalink. They are verified by size and infohash before use and only used when the job stalls. Never searches.",
+              {"id": _str("Job id."), "mirror": _strs("Mirror URLs of the same file."), "alt": _strs(".torrent paths, magnets, or metalink paths."),
+               "sha256": _str("Expected SHA-256."), "now": _bool("Try the fallback at the next tick.")},
+              ["id"], ["sources"], ["id"], {"mirror": "--mirror", "alt": "--alt", "sha256": "--sha256", "now": "--now"}),
         _tool("purge", "Privacy cleanup: delete logs, control files, and the stored URL/magnet of complete or failed jobs, keeping downloaded files. Never touches running, queued, paused, waiting, or retrying jobs.",
               {"ids": _strs("Job ids. Omit with all."), "all": _bool("Every complete or failed job."),
                "forget": _bool("Also delete the stub with output paths."), "dry_run": _bool("Only report.")},
@@ -3255,6 +3666,7 @@ def schema_document():
             "stop_cause": {"type": ["string", "null"], "description": "Why the last run ended: network, stalled, error, or null."},
             "paused_by": {"type": ["string", "null"], "description": "user when paused with aria-dl pause. Auto-resume never touches these."},
             "auto_resume": {"type": ["string", "null"], "description": "armed (restarts on network recovery), backoff, daily_cap, off, or null when not a network stop."},
+            "fallback": {"type": ["string", "null"], "description": "Same-file fallback: armed (sources attached, not used yet), active, exhausted (nothing passed verification), off, or null."},
             "state": {"type": "string", "enum": ["queued", "running", "waiting", "retrying", "paused", "complete", "failed", "removed"]},
             "progress": progress,
             "bytes": {"type": "object", "properties": {"done": {"type": ["integer", "null"]}, "total": {"type": ["integer", "null"]}}},
@@ -3297,6 +3709,7 @@ def schema_document():
             "cookies_status": "{path, exists, mtime, age_seconds, cookie_count, login, earliest_expiry, hint}. No cookie names or values.",
             "cookies_refresh": "{ok, browser, cookie_count, login, path} or {ok:false, error, hint?}.",
             "version": "{name, version, python, dependencies:{aria2c, yt-dlp, ffmpeg}}.",
+            "sources": "A job object. fallback is armed, active, or exhausted; mirrors/alt counts are in fallback_sources.",
             "purge": "{purged:[id], forgotten:[id], skipped:[{id, state, reason}], dry_run}. Exit 1 if a named id was skipped.",
             "net": "{enabled, state (up|down|unknown), since, checked, last_down, recoveries, pending, last_resumed[], probe_targets[], probe_interval, armed[], held[], log}; --check adds reachable_now.",
             "error": "{ok:false, error, message, hint?}. error is usage, not_found, or cancelled.",
@@ -3369,6 +3782,8 @@ def main(argv=None):
     OUT_JSON = bool(getattr(o, "json", False) or GLOBAL_JSON or env_on("ARIA_DL_JSON"))
     os.makedirs(JOBS, exist_ok=True)
     if o.cmd == "add" and o.retries < 0: fail(EXIT_USAGE, "usage", "--retries must be >= 0")
+    if o.cmd in ("add", "sources") and getattr(o, "sha256", None) and not re.match(r"^[0-9a-fA-F]{64}$", o.sha256):
+        fail(EXIT_USAGE, "usage", "--sha256 needs 64 hex characters")
     if o.cmd == "add" and o.proxy is not None and o.no_proxy: fail(EXIT_USAGE, "usage", "use either --proxy or --no-proxy")
     try:
         try:
@@ -3623,6 +4038,8 @@ def dispatch_rules(o):
 def dispatch(o):
     if o.cmd == "add":
         sources, from_batch = collect_sources(o)
+        if (o.mirror or o.alt or o.sha256) and len(sources) != 1:
+            fail(EXIT_USAGE, "usage", "--mirror, --alt, and --sha256 describe one file; add one source at a time")
         made, errors = [], []
         for idx, s in enumerate(sources, 1):
             label = f"{o.name} #{idx}" if (o.name and len(sources) > 1) else o.name
@@ -3766,6 +4183,8 @@ def dispatch(o):
     elif o.cmd == "tools":
         emit(tools_document())
     elif o.cmd == "tick": tick()
+    elif o.cmd == "sources":
+        cmd_sources(o)
     elif o.cmd == "purge":
         cmd_purge(o)
     elif o.cmd == "net":

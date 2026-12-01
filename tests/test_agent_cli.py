@@ -708,5 +708,119 @@ class AriaDlAgentTests(unittest.TestCase):
             srv.shutdown()
 
 
+    def make_torrent(self, path, payload, announce=b"http://127.0.0.1:9/announce", webseed=None):
+        info = b"d6:lengthi%de4:name%d:%s12:piece lengthi16384e6:pieces%d:" % (len(payload), len(os.path.basename(path)), os.path.basename(path).encode(), 20 * ((len(payload) + 16383) // 16384))
+        pieces = b"".join(hashlib.sha1(payload[i:i + 16384]).digest() for i in range(0, len(payload), 16384))
+        info += pieces + b"e"
+        body = b"d8:announce%d:%s" % (len(announce), announce)
+        body += b"4:info" + info
+        if webseed:
+            body += b"8:url-list%d:%s" % (len(webseed), webseed)
+        body += b"e"
+        with open(path, "wb") as fh:
+            fh.write(body)
+        return hashlib.sha1(info).hexdigest()
+
+    def test_fallback_sources_verified_by_size_and_infohash(self):
+        import http.server, threading
+        payload = os.urandom(40000)
+        class Srv(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_HEAD(self):
+                size = len(payload) if self.path.startswith("/good") else 123
+                self.send_response(200); self.send_header("Content-Length", str(size)); self.end_headers()
+            do_GET = do_HEAD
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Srv)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        try:
+            mod = load_module(self.home)
+            mod.save_config({"fallback_after": "0"})
+            job = self.make_job(mod, "fbfb0001", kind="url", source=base + "/good/orig.bin", state="running", started_ts=1.0)
+            mod.attach_sources(job, [base + "/good/copy.bin", base + "/bad/other.bin"], None, None)
+            acc = mod.verify_sources(job)
+            self.assertEqual(acc["mirrors"], [base + "/good/copy.bin"])
+            self.assertEqual(acc["rejected"][0]["source"], base + "/bad/other.bin")
+            # BT: same-infohash torrent accepted with its trackers and a size-checked web seed; other infohash rejected
+            good_t = os.path.join(self.home, "same.torrent"); other_t = os.path.join(self.home, "other.torrent")
+            ih = self.make_torrent(good_t, payload, announce=b"http://127.0.0.1:7/announce")
+            self.make_torrent(other_t, os.urandom(500))
+            bt = self.make_job(mod, "fbfb0002", kind="magnet", source="magnet:?xt=urn:btih:" + ih, state="running", started_ts=1.0)
+            mod.attach_sources(bt, [base + "/good/seed.bin", base + "/bad/seed.bin"], [good_t, other_t, "magnet:?xt=urn:btih:" + "0" * 40], None)
+            mod.save(bt)
+            acc = mod.verify_sources(bt)
+            self.assertTrue(acc["torrent"].endswith(".torrent"))
+            self.assertEqual(acc["trackers"], ["http://127.0.0.1:7/announce"])
+            self.assertEqual(acc["mirrors"], [base + "/good/seed.bin"])
+            self.assertEqual(sorted(r["why"] for r in acc["rejected"]), ["infohash differs", "infohash differs", "size 123 != 40000"])
+            # trigger: restart into fallback, keep it once active, and privacy cleanup drops the sources
+            mod.stop = lambda j, state: mod.save(dict(j, state=state, pid=None))
+            self.assertTrue(mod.maybe_source_fallback(mod.load("fbfb0002"), now_ts=10.0))
+            rec = mod.load("fbfb0002")
+            self.assertEqual((rec["state"], rec["fallback"]["active"], mod.fallback_state(rec)), ("queued", True, "active"))
+            self.assertEqual(mod.fallback_inputs(rec)[:3], ["-T", acc["torrent"], base + "/good/seed.bin"])
+            mod.save(dict(rec, state="complete", completed_ts=1.0))
+            mod.privacy_sweep()
+            with open(os.path.join(mod.jdir("fbfb0002"), "job.json")) as fh:
+                raw = fh.read()
+            self.assertNotIn("127.0.0.1", raw)
+            self.assertEqual(os.listdir(mod.jdir("fbfb0002")), ["job.json"])
+        finally:
+            srv.shutdown()
+
+    def test_fallback_needs_one_source_and_off_switch(self):
+        proc = self.run_cli(["add", "https://a.example/1", "https://a.example/2", "--mirror", "https://b.example/1", "--json"])
+        self.assertEqual(proc.returncode, 2)
+        _, body = self.add("https://a.example/one.bin", extra=["--mirror", "https://b.example/one.bin", "--sha256", "a" * 64])
+        self.assertEqual(body["fallback"], "armed")
+        self.run_cli(["config", "set", "fallback", "off"])
+        status = self.parse(self.run_cli(["status", body["id"], "--json"]))
+        self.assertEqual(status["fallback"], "off")
+        bad = self.run_cli(["add", "https://www.youtube.com/watch?v=aaaaaaaaaaa", "--mirror", "https://b.example/x", "--json"])
+        self.assertNotEqual(bad.returncode, 0)
+        src = self.parse(self.run_cli(["sources", body["id"], "--mirror", "https://c.example/one.bin", "--json"]))
+        self.assertEqual(src["fallback_sources"]["mirrors"], 2)
+
+
+    def test_fallback_after_failed_attempt_and_stall_floor(self):
+        import http.server, threading
+        class Srv(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_HEAD(self):
+                self.send_response(200); self.send_header("Content-Length", "5000"); self.end_headers()
+            do_GET = do_HEAD
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Srv)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        mirror = "http://127.0.0.1:%d/m.bin" % srv.server_address[1]
+        try:
+            mod = load_module(self.home)
+            mod.save_config({"fallback_after": "0"})
+            j = self.make_job(mod, "fbfb0003", kind="url", source="http://127.0.0.1:9/dead.bin", state="retrying",
+                              stop_cause="network", next_retry_ts=9e9)
+            mod.attach_sources(j, [mirror], None, "b" * 64); mod.save(j)
+            self.assertFalse(mod.maybe_source_fallback(mod.load("fbfb0003"), now_ts=5.0))  # outage: auto-resume's job
+            mod.save(dict(mod.load("fbfb0003"), stop_cause="error"))
+            self.assertTrue(mod.maybe_source_fallback(mod.load("fbfb0003"), now_ts=5.0))
+            rec = mod.load("fbfb0003")
+            self.assertEqual((rec["state"], rec["next_retry_ts"], rec["fallback"]["reason"]), ("queued", None, "failed"))
+            self.assertEqual(rec["fallback"]["mirrors"], [mirror])  # size unknown, accepted because sha256 is set
+            run = self.make_job(mod, "fbfb0004", kind="url", source="http://127.0.0.1:9/x.bin", state="running", started_ts=1.0)
+            self.assertIsNone(mod.fallback_trigger(run, 10.0))
+            self.assertIsNone(mod.fallback_trigger(run, 100.0))  # under the 120 s floor despite fallback_after 0
+            self.assertEqual(mod.fallback_trigger(run, 131.0), "stalled")
+            # trickling progress (about 5 KiB/s) is still a stall; 10 KiB/s default floor
+            slow = self.make_job(mod, "fbfb0005", kind="url", source="http://127.0.0.1:9/y.bin", state="running", started_ts=1.0)
+            log = os.path.join(mod.jdir("fbfb0005"), "aria2.log")
+            with open(log, "w") as fh: fh.write("[#a1 1.0MiB/30MiB(3%) CN:8 DL:0B]\n")
+            self.assertIsNone(mod.fallback_trigger(slow, 0.0))
+            with open(log, "a") as fh: fh.write("[#a1 1.6MiB/30MiB(5%) CN:8 DL:5KiB]\n")
+            self.assertEqual(mod.fallback_trigger(slow, 125.0), "stalled")
+            mod.save_config({"fallback_after": "0", "fallback_min_speed": "1K"})
+            self.assertEqual(mod.fallback_min_speed(), 1024)
+            self.assertIsNone(mod.fallback_trigger(slow, 125.0))
+        finally:
+            srv.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()
